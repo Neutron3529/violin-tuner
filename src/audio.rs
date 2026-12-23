@@ -1,7 +1,12 @@
 //! 麦克风音频采集模块（对应 AGENTS.md 第 3 节 audio.rs 职责）。
 //!
-//! 用 cpal 打开默认输入设备，启动采集流，把 f32 单声道采样写入共享缓冲。
+//! 用 cpal 打开输入设备，启动采集流，把 f32 单声道采样写入共享缓冲。
 //! 本模块不做任何分析计算；分析由 iced subscription 触发（见 app.rs）。
+//!
+//! 设备选择策略：优先系统默认输入设备（`default_input_device()`，正常系统行为不变）；
+//! 当默认设备打开失败（如 ALSA `default` 虚拟设备被系统级配置缺失破坏）时，
+//! 回退到枚举 host 的输入设备并逐个尝试，物理设备（`hw:`/`plughw:`）优先。
+//! 全部失败时返回 [`AudioError`]，错误信息包含尝试过的设备与失败原因，便于排查。
 //!
 //! 共享缓冲采用 `Arc<Mutex<Vec<f32>>>`，音频线程写入、分析线程按帧读取；
 //! 缓冲长度超过上限时丢弃最旧样本，保证分析线程总能拿到最近样本。
@@ -9,7 +14,9 @@
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, SupportedStreamConfig};
+use cpal::{
+    Device, SampleFormat, Stream, SupportedStreamConfig, SAMPLE_RATE_48K, SAMPLE_RATE_CD,
+};
 
 /// 共享样本缓冲：音频线程写入，分析线程读取。
 pub type SharedSamples = Arc<Mutex<Vec<f32>>>;
@@ -41,24 +48,66 @@ impl std::fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
-/// 打开默认输入设备并启动采集流，把 f32 单声道样本写入 `shared`。
+/// 打开输入设备并启动采集流，把 f32 单声道样本写入 `shared`。
+///
+/// 设备选择策略：
+/// 1. 优先尝试系统默认输入设备（`default_input_device()`），正常系统行为不变；
+/// 2. 默认设备打开失败时回退：枚举 host 的输入设备，物理设备（`hw:`/`plughw:`，
+///    方向经实测可靠）优先于虚拟设备（ALSA hints），逐个构建采集流并 `play()`，
+///    成功即返回；
+/// 3. 全部失败时返回 [`AudioError`]，错误信息包含每个尝试过的设备与失败原因。
 ///
 /// `max_samples` 为共享缓冲保留的最大样本数（建议 ≥ `fft_size` + 一个分析周期的余量）。
 /// 返回的 [`Stream`] 必须保持存活（由调用方持有），丢弃它会停止采集。
 pub fn start_capture(shared: SharedSamples, max_samples: usize) -> Result<Stream, AudioError> {
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or(AudioError::NoDefaultInputDevice)?;
+    let mut attempts: Vec<String> = Vec::new();
 
-    let config: SupportedStreamConfig = device
-        .default_input_config()
-        .map_err(|e| AudioError::Stream(e.to_string()))?;
+    // 1. 首选：系统默认输入设备（正常系统行为不变）
+    if let Some(device) = host.default_input_device() {
+        let label = device_label(&device);
+        match try_open_input_stream(&device, &shared, max_samples) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                eprintln!("默认输入设备 {label} 不可用（{err}），回退到枚举输入设备…");
+                attempts.push(format!("{label}: {err}"));
+            }
+        }
+    }
 
-    // SampleRate 是 u32 的类型别名（cpal 0.18）
-    let _sample_rate = config.sample_rate();
+    // 2. 回退：枚举 host 的输入设备（物理设备优先），逐个尝试。
+    // 注：ALSA host 下 supports_input 基于实测方向判断，枚举时不会打开设备。
+    if let Ok(devices) = host.input_devices() {
+        for device in order_input_devices(devices) {
+            let label = device_label(&device);
+            match try_open_input_stream(&device, &shared, max_samples) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => attempts.push(format!("{label}: {err}")),
+            }
+        }
+    }
+
+    // 3. 全部失败：错误信息带上尝试过的设备与原因；无任何候选时报无默认设备
+    if attempts.is_empty() {
+        return Err(AudioError::NoDefaultInputDevice);
+    }
+    Err(AudioError::Stream(format!(
+        "未找到可用的输入设备；已尝试：{}",
+        attempts.join("; ")
+    )))
+}
+
+/// 在候选设备上构建采集流并启动播放，失败时返回可记录的 [`AudioError`]。
+///
+/// 先从设备支持的输入格式里挑 `f32`（优先）或 `i16`（本模块仅支持这两种），
+/// 再构建流并 `play()`。
+fn try_open_input_stream(
+    device: &Device,
+    shared: &SharedSamples,
+    max_samples: usize,
+) -> Result<Stream, AudioError> {
+    let config = pick_input_config(device)?;
     let channels = config.channels() as usize;
-
     let err_fn = |err| eprintln!("音频采集错误: {err}");
 
     let stream = match config.sample_format() {
@@ -100,11 +149,71 @@ pub fn start_capture(shared: SharedSamples, max_samples: usize) -> Result<Stream
         }
     };
 
-    stream
-        .play()
-        .map_err(|e| AudioError::Stream(e.to_string()))?;
-
+    stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
     Ok(stream)
+}
+
+/// 从设备支持的输入格式中挑选 `f32`（优先）或 `i16` 的标准采样率配置。
+///
+/// ALSA host 下 `supported_input_configs()` 会打开设备探测格式（物理设备方向经实测，
+/// 安全）；设备不支持 `f32`/`i16` 时返回 [`AudioError::Stream`]，调用方应跳过该设备。
+fn pick_input_config(device: &Device) -> Result<SupportedStreamConfig, AudioError> {
+    let mut f32_range = None;
+    let mut i16_range = None;
+    let configs = device
+        .supported_input_configs()
+        .map_err(|e| AudioError::Stream(e.to_string()))?;
+    for range in configs {
+        match range.sample_format() {
+            SampleFormat::F32 => {
+                f32_range = f32_range.or(Some(range));
+            }
+            SampleFormat::I16 => {
+                i16_range = i16_range.or(Some(range));
+            }
+            _ => {}
+        }
+    }
+
+    let range = f32_range.or(i16_range).ok_or_else(|| {
+        AudioError::Stream("设备不支持 f32/i16 采样格式".to_string())
+    })?;
+
+    // 优先 48kHz（本项目标准采样率），其次 44.1kHz，最后取最大采样率
+    let config = if range.contains_rate(SAMPLE_RATE_48K) {
+        range.with_sample_rate(SAMPLE_RATE_48K)
+    } else if range.contains_rate(SAMPLE_RATE_CD) {
+        range.with_sample_rate(SAMPLE_RATE_CD)
+    } else {
+        range.with_max_sample_rate()
+    };
+    Ok(config)
+}
+
+/// 设备的可读标签：优先用 ALSA pcm_id（如 `default`、`hw:CARD=2,DEV=0`），
+/// 获取失败时用 Display（设备描述名）。
+fn device_label(device: &Device) -> String {
+    device
+        .id()
+        .map(|id| id.id().to_string())
+        .unwrap_or_else(|_| device.to_string())
+}
+
+/// 回退排序：物理设备优先（`hw:` 直连 > `plughw:` 带转换），虚拟设备（ALSA hints）最后；
+/// 组内保持枚举顺序（`sort_by_key` 为稳定排序）。
+fn order_input_devices(devices: impl Iterator<Item = Device>) -> Vec<Device> {
+    let mut devices: Vec<Device> = devices.collect();
+    devices.sort_by_key(|device| match device_pcm_id(device).as_deref() {
+        Some(pcm_id) if pcm_id.starts_with("hw:") => 0,
+        Some(pcm_id) if pcm_id.starts_with("plughw:") => 1,
+        _ => 2,
+    });
+    devices
+}
+
+/// 设备的 ALSA pcm_id（如 `default`、`hw:CARD=2,DEV=0`）；获取失败时返回 `None`。
+fn device_pcm_id(device: &Device) -> Option<String> {
+    device.id().ok().map(|id| id.id().to_string())
 }
 
 /// 把一帧单声道样本写入共享缓冲，超过 `max_samples` 时丢弃最旧样本。
