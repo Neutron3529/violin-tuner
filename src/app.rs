@@ -72,10 +72,17 @@ pub struct App {
     pub last_tick: Option<Instant>,
 }
 
-/// 初始化应用状态（由 main.rs 的 boot 调用）。
-pub fn boot(samples: SharedSamples, audio_error: Option<String>) -> App {
+/// 初始化应用状态（由 main.rs 调用）。
+///
+/// `sample_rate` 为音频设备实际采集采样率（Hz），写入 DSP 配置用于 bin→Hz 换算，
+/// 避免采样率错配导致频率显示偏差（如 44100Hz 设备被当成 48000Hz 分析）；
+/// 采集启动失败时由调用方传入默认值 48000 兜底。
+pub fn boot(samples: SharedSamples, sample_rate: u32, audio_error: Option<String>) -> App {
     App {
-        dsp_cfg: DspConfig::default(),
+        dsp_cfg: DspConfig {
+            sample_rate,
+            ..Default::default()
+        },
         samples,
         hold_state: HoldState::default(),
         analysis: None,

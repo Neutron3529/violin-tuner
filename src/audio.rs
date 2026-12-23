@@ -58,8 +58,13 @@ impl std::error::Error for AudioError {}
 /// 3. 全部失败时返回 [`AudioError`]，错误信息包含每个尝试过的设备与失败原因。
 ///
 /// `max_samples` 为共享缓冲保留的最大样本数（建议 ≥ `fft_size` + 一个分析周期的余量）。
-/// 返回的 [`Stream`] 必须保持存活（由调用方持有），丢弃它会停止采集。
-pub fn start_capture(shared: SharedSamples, max_samples: usize) -> Result<Stream, AudioError> {
+/// 返回 `(Stream, 实际采集采样率)`：[`Stream`] 必须保持存活（由调用方持有），
+/// 丢弃它会停止采集；采样率为设备实际选中的采样率，调用方应把它写入 DSP 配置，
+/// 避免采样率错配导致频率换算错误（如 44100Hz 设备被当成 48000Hz 分析）。
+pub fn start_capture(
+    shared: SharedSamples,
+    max_samples: usize,
+) -> Result<(Stream, u32), AudioError> {
     let host = cpal::default_host();
     let mut attempts: Vec<String> = Vec::new();
 
@@ -67,7 +72,7 @@ pub fn start_capture(shared: SharedSamples, max_samples: usize) -> Result<Stream
     if let Some(device) = host.default_input_device() {
         let label = device_label(&device);
         match try_open_input_stream(&device, &shared, max_samples) {
-            Ok(stream) => return Ok(stream),
+            Ok(result) => return Ok(result),
             Err(err) => {
                 eprintln!("默认输入设备 {label} 不可用（{err}），回退到枚举输入设备…");
                 attempts.push(format!("{label}: {err}"));
@@ -81,7 +86,7 @@ pub fn start_capture(shared: SharedSamples, max_samples: usize) -> Result<Stream
         for device in order_input_devices(devices) {
             let label = device_label(&device);
             match try_open_input_stream(&device, &shared, max_samples) {
-                Ok(stream) => return Ok(stream),
+                Ok(result) => return Ok(result),
                 Err(err) => attempts.push(format!("{label}: {err}")),
             }
         }
@@ -105,8 +110,9 @@ fn try_open_input_stream(
     device: &Device,
     shared: &SharedSamples,
     max_samples: usize,
-) -> Result<Stream, AudioError> {
+) -> Result<(Stream, u32), AudioError> {
     let config = pick_input_config(device)?;
+    let sample_rate = config.sample_rate();
     let channels = config.channels() as usize;
     let err_fn = |err| eprintln!("音频采集错误: {err}");
 
@@ -150,7 +156,7 @@ fn try_open_input_stream(
     };
 
     stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
-    Ok(stream)
+    Ok((stream, sample_rate))
 }
 
 /// 从设备支持的输入格式中挑选 `f32`（优先）或 `i16` 的标准采样率配置。
