@@ -70,12 +70,14 @@ cargo tree | grep -iE "x11|xcb"  # 验证未引入 X11 后端（应无结果）
 
 ## 5. 编码规范
 
-- Rust edition 2021（或 rustc 支持的最新 edition）
+- Rust edition 2024（本项目采用；rustc 1.103 nightly 支持）
 - 公开函数 / 类型加文档注释 `///`
 - 错误处理：小项目可用 `Box<dyn Error>` 或 `thiserror`；音频线程错误要能传达到 UI
 - 共享状态用 `Arc<Mutex<>>`；避免在锁内做重计算（FFT 在锁外做）
 - 不引入 DESIGN.md 第 8 节未列出的依赖；确需新增先在报告中说明理由
 - 命名：模块 snake_case，类型 PascalCase，函数 snake_case
+- iced 0.14 + edition 2024：`.theme()` 用传值 `.theme(Theme::Dark)` 而非闭包
+  （Rust 2024 early-bound 规则下闭包形式会编译失败）
 
 ## 6. 子 agent 工作规则
 

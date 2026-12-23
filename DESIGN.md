@@ -125,7 +125,7 @@ pub struct DspConfig {
 - 帧长 N：默认 8192（≈171ms @48k，bin ≈ 5.86Hz），可配置 4096 / 8192 / 16384
   - 权衡：N 越大低频分辨率越好但延迟越高；8192 对吉他低音 E2(82Hz) 配合抛物线插值可接受
 - 窗函数：Hann
-- FFT：rustfft `RealFft`（f32 输入 → 复数谱）
+- FFT：rustfft 6.x 无 `RealFft`，改用复数 FFT：实数样本填 `Complex::new(sample, 0.0)`，用 `FftPlanner::plan_fft_forward(N)` 处理
 - 幅度谱：`|X[k]|`，bin 频率 = `k × sample_rate / N`
 - 峰值检测：在 `[freq_min, freq_max]`（默认 40~2000Hz）内找最大 bin，排除 DC
 - **抛物线插值**：用峰值 bin 及左右相邻 bin 的幅度做抛物线拟合，把频率精度提升到亚 bin 级
@@ -133,10 +133,13 @@ pub struct DspConfig {
 ### 6.2 分贝计算
 
 ```
-peak_amp = max(|X[k]|) × 2 / N        // 归一化到全 Scale
+peak_amp = max(|X[k]|) × 4 / N        // 归一化到全 Scale
 db = 20 × log10(max(peak_amp, 1e-9))  // dBFS，0 dB = 满 Scale
 ```
 
+幅度按单边谱补偿（×2）与 Hann 窗相干增益补偿（×2）合并为 ×4/N：
+Hann 窗的相干增益为 0.5，归一化时需再除以 0.5（即乘 2），
+故总补偿为 2 × 2 = 4。这样正弦稳态信号的 dB 读数接近 0 dB。
 显示形如 `-12.3 dB`。
 
 ### 6.3 音名与音分计算
@@ -174,6 +177,8 @@ else:
     last_shown_db   = current_db
 ```
 
+- 初始状态：以 `last_shown_freq <= 0.0` 作为「无历史」哨兵，
+  首帧检测到音高时直接切换显示，不经过衰减。
 - `decay_rate` 默认 1.0 dB/s（可配置 0.5~10）；速率越大切换越灵敏
 - 含义：信号消失后，显示频率会"保持"一段时间（旧响度线性衰减），直到当前能量超过衰减后的旧响度才切换
 - 可选：对 `shown_freq` 做轻度 EMA 平滑（α≈0.3）避免数字乱跳（实现 agent 自行决定）
