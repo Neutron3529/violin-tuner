@@ -424,9 +424,10 @@ mod tests {
 
     #[test]
     fn apply_hold_decay_rate_scales() {
-        let mut state = HoldState::default();
-        state.last_shown_freq = 440.0;
-        state.last_shown_db = -10.0;
+        let mut state = HoldState {
+            last_shown_freq: 440.0,
+            last_shown_db: -10.0,
+        };
 
         let quiet = AnalysisResult {
             freq: 880.0,

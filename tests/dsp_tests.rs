@@ -129,9 +129,10 @@ fn hold_keeps_old_then_switches() {
 
 #[test]
 fn hold_decay_rate_scales() {
-    let mut state = HoldState::default();
-    state.last_shown_freq = 440.0;
-    state.last_shown_db = -10.0;
+    let mut state = HoldState {
+        last_shown_freq: 440.0,
+        last_shown_db: -10.0,
+    };
 
     let quiet = result(880.0, -60.0);
 
