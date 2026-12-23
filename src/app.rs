@@ -179,16 +179,18 @@ fn tick_stream(interval: &Duration) -> mpsc::Receiver<Instant> {
 /// 音分计 → 八度 + 音名 → Hz + dB → 模式标签 → 控制区（基准 / 衰减 / 暂停）。
 pub fn view(app: &App) -> Element<'_, Message> {
     // 显示内容：衰减保持后的频率 + 当前帧响度；未分析时显示占位符
-    let (note, octave, cents, db_text, freq_text) = match &app.analysis {
+    let (note, octave, cents, db_text, freq_text, std_text) = match &app.analysis {
         Some(result) => {
             let (note, octave, cents) =
                 dsp::note_from_freq(app.shown_freq, app.dsp_cfg.ref_freq);
+            let std_freq = dsp::standard_freq(app.shown_freq, app.dsp_cfg.ref_freq);
             (
                 note,
                 octave.to_string(),
                 cents,
                 format!("{:.1} dB", result.db),
                 format!("{:.1} Hz", app.shown_freq),
+                format!("标准 {}{} {:.1} Hz", note, octave, std_freq),
             )
         }
         None => (
@@ -197,6 +199,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             0.0,
             "--.- dB".to_string(),
             "--.- Hz".to_string(),
+            String::new(),
         ),
     };
 
@@ -217,6 +220,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ]
         .spacing(12),
         row![text(freq_text).size(18.0), text(db_text).size(18.0)].spacing(24),
+        text(std_text).size(14.0),
         pick_list(
             PRESETS.iter().map(|&s| s.to_string()).collect::<Vec<String>>(),
             Some(app.preset.clone()),

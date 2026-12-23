@@ -108,6 +108,31 @@ pub fn note_from_freq(freq: f32, ref_freq: f32) -> (&'static str, u8, f32) {
     (NOTE_NAMES[note_index], octave as u8, cents)
 }
 
+/// 标准音高计算（FR-9，DESIGN.md 6.3）：最接近半音的理想频率（Hz）。
+///
+/// 把 freq 换算成相对 ref_freq 的半音数，四舍五入到最近半音，
+/// 再代回十二平均律得到该音「应该是多少 Hz」，作为调音靶子。
+///
+/// # Examples
+///
+/// ```
+/// use pitch_meter::dsp::standard_freq;
+///
+/// // A4 = 440 Hz，标准音就是 440.0
+/// assert!((standard_freq(440.0, 440.0) - 440.0).abs() < 0.01);
+/// // A5 = 880 Hz
+/// assert!((standard_freq(880.0, 440.0) - 880.0).abs() < 0.01);
+/// // C4 ≈ 261.6 Hz，标准音约 261.63
+/// assert!((standard_freq(261.6, 440.0) - 261.63).abs() < 0.1);
+/// ```
+pub fn standard_freq(freq: f32, ref_freq: f32) -> f32 {
+    // n_semitones = 12 × log2(f / ref)，nearest = round(n_semitones)
+    let n_semitones = 12.0 * (freq / ref_freq).log2();
+    let nearest = n_semitones.round();
+    // standard_freq = ref × 2^(nearest / 12)
+    ref_freq * (nearest / 12.0).exp2()
+}
+
 /// 衰减保持逻辑（DESIGN.md 6.4，核心交互）。
 ///
 /// 每帧计算 `effective_prev_db = last_shown_db - decay_rate × dt`：

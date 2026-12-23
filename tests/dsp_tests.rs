@@ -3,7 +3,7 @@
 //! 覆盖：音名计算、衰减保持逻辑、峰值检测（合成正弦波，误差 < 1%）。
 
 use pitch_meter::dsp::{
-    analyze_frame, apply_hold, note_from_freq, AnalysisResult, DspConfig, HoldState,
+    analyze_frame, apply_hold, note_from_freq, standard_freq, AnalysisResult, DspConfig, HoldState,
 };
 
 /// 合成正弦波样本。
@@ -75,6 +75,32 @@ fn octave_boundaries() {
     let (note, octave, _) = note_from_freq(220.0, 440.0);
     assert_eq!(note, "A");
     assert_eq!(octave, 3);
+}
+
+// ── 标准音高（FR-9）──
+
+#[test]
+fn standard_freq_a4() {
+    // A4 = 440 Hz，标准音就是 440.0
+    assert!((standard_freq(440.0, 440.0) - 440.0).abs() < 0.01);
+}
+
+#[test]
+fn standard_freq_a5() {
+    // A5 = 880 Hz
+    assert!((standard_freq(880.0, 440.0) - 880.0).abs() < 0.01);
+}
+
+#[test]
+fn standard_freq_c4() {
+    // C4 约 261.6 Hz，标准音约 261.63（440 * 2^(-9/12)）
+    assert!((standard_freq(261.6, 440.0) - 261.63).abs() < 0.1);
+}
+
+#[test]
+fn standard_freq_slightly_sharp_stays_on_a4() {
+    // 443 Hz 略高于 A4 但不足半音，最近半音仍是 A4，标准音应是 440.0
+    assert!((standard_freq(443.0, 440.0) - 440.0).abs() < 0.01);
 }
 
 // ── 衰减保持逻辑 ──
