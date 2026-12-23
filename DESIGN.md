@@ -18,6 +18,7 @@
 | FR-6 | **衰减保持逻辑**（核心交互，见 6.4）：维护「上一时刻显示的频率与响度」，用「上次响度 × 衰减」与「当前响度」比较，决定继续显示旧频率还是切换到新频率 |
 | FR-7 | 基准频率可修改：UI 提供输入框修改 ref（A4 基准） |
 | FR-8 | 仅 Wayland：不编译、不依赖 X11 后端 |
+| FR-9 | 标准音高显示：根据 ref（A4=440Hz）算出当前频率最接近的标准音频率（Hz），辅助精准调音 |
 
 ## 3. 非功能需求（NFR）
 
@@ -41,6 +42,7 @@
 │          2  A                 │  ← 八度数字（小）+ 音名（大）
 │                               │
 │   440.7 Hz      -12.3 dB      │  ← 频率 + 分贝
+│      标准 A4 440.0 Hz         │  ← 标准音高（FR-9）
 │          Violin               │  ← 模式标签（预设选择，纯显示）
 ├───────────────────────────────┤
 │  A4 基准: [440.0] Hz          │  ← 控制区
@@ -94,6 +96,9 @@ src/
 
 ```rust
 // dsp.rs
+/// 标准音高计算（FR-9）：最接近半音的理想频率（Hz）
+pub fn standard_freq(freq: f32, ref_freq: f32) -> f32;
+
 pub struct AnalysisResult {
     pub freq: f32,        // 能量最高频率 (Hz)
     pub db: f32,          // 该频率的响度 (dBFS)
@@ -149,8 +154,15 @@ n_semitones = 12 × log2(f / ref)      // 相对 A4 的半音数（浮点）
 nearest     = round(n_semitones)      // 最近半音
 note_index  = (9 + nearest) mod 12    // C=0 音名表，A4 对应 index 9
 octave      = 4 + floor((9 + nearest) / 12)
-cents       = 1200 × (n_semitones - nearest)   // 显示前钳制到 ±50
+cents       = 100 × (n_semitones - nearest)   // 显示前钳制到 ±50
 ```
+
+标准音高（最近半音的理想频率，FR-9）：
+```
+standard_freq = ref × 2^(nearest / 12)
+```
+把最近半音数 nearest 代回十二平均律，得到该音「应该是多少 Hz」，
+作为调音靶子（A4=440.0、C4≈261.6）。对应纯函数 `dsp::standard_freq(freq, ref)`。
 
 音名表：`["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]`
 
