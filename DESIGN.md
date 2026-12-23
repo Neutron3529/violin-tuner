@@ -1,0 +1,408 @@
+# DESIGN.md — 实时调音器（recorder）架构设计
+
+本文件是项目的唯一需求/设计真源（single source of truth）。所有实现与测试以本文件为准；若实现过程中发现设计缺陷，先修改本文件并通知 lead，再继续。
+
+## 1. 目标
+
+一个用 Rust 编写的 Linux 实时调音器图形程序：
+
+- 从麦克风（任意可用音频输入设备）读取音频；
+- 用 FFT 找出当前窗口中能量最高的频率；
+- 在 iced 图形界面中显示调音信息：
+  - 以可配置的基准音（默认 A4 = 440 Hz）计算音名与音分（cents）偏移；
+  - 以「-50 … 0 … +50 cents」的彩色刻度条显示偏移；
+  - 用七段数码管风格的大数字显示当前音分偏移；
+  - 显示当前音名（如 `A4`）；
+  - 显示当前（保持后）音高的 Hz 数；
+  - 显示当前能量最高频率的分贝数（dB）；
+  - 可选显示衰减保持能量的 dB，便于观察 hold 行为。
+- 显示频率采用「峰值保持 + 指数衰减」：比较「上一时刻显示的频率能量 × 衰减」与「当前窗口最高能量峰的能量」，两者中更大者决定显示保持旧频率还是刷新为当前频率；衰减率可调，默认每秒 10 dB。
+- 图形层只支持 Wayland（不启用 X11 后端）。
+- 所有代码相关工作由子 agent 完成（见 AGENTS.md）。
+
+### 1.1 非目标
+
+- 不支持 X11 / XWayland 后端（编译时关闭 iced 的 `x11` feature）。
+- 不录音、不保存音频文件、不做频谱瀑布图。
+- 不做音色/乐器拟合、不做谐波（泛音）识别：直接取能量最高峰。
+- 不跨平台：仅 Linux + Wayland + cpal（ALSA/ PulseAudio/ PipeWire 都可经其路由）。
+
+## 2. 参考图与视觉意图
+
+参考截图是一台 `ET-05V` 夹式调音器：
+
+- 深色圆角外壳，黑色面板；
+- 顶部一条弧形/条形的彩色刻度：左侧 `-50`，中间 `0`，右侧 `+50`，从绿 → 黄 → 红分段；
+- 中间一个超大的浅蓝白色七段数码管数字（显示 offset）；
+- 左下小字（频率数字，蓝色），右下音名（如 `Violin`）；
+- 底部型号字样（我们可以替换成自己的标题或状态文字）。
+
+我们的界面保留这种气质（深色面板、七段数字、彩色刻度、蓝色信息字），但额外显示 Hz 与 dB，并简化弧形刻度为水平刻度条（实现更稳、更易读）。
+
+## 3. 总体架构
+
+```
+┌─────────────────────── tuner-core（纯逻辑库 + 音频采集）───────────────────────┐
+│  audio.rs   cpal 设备枚举与输入流；把 f32 交错帧下混为单声道推入 SPSC 环形队列  │
+│  dsp.rs     窗函数、FFT、功率谱、峰值搜索、抛物线插值、dBFS 归一化             │
+│  pitch.rs   频率 → MIDI 音高 / 音名 / 八度 / cents（以 A4 基准可配）           │
+│  hold.rs    HoldState：峰值保持 + 无记忆指数衰减（默认 10 dB/秒）              │
+│  pipeline.rs TunerEngine：环形窗口滑窗、hop 触发、整合上面三者 → DisplayState  │
+│  config.rs  TunerConfig（带校验的默认值）                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+                 ▲ 依赖                                         ▲ 依赖
+┌──────────────────────── tuner-app（iced 可执行文件，仅 Wayland）───────────────┐
+│  main.rs     CLI 参数解析（clap）、日志、iced boot                              │
+│  app.rs      iced Application：状态、Subscription、update、view                │
+│  bridge.rs   后台线程（音频回调 → TunerEngine → 有界 channel → 订阅）          │
+│  theme.rs    配色/尺寸常量                                                     │
+│  widgets/    纯 canvas 绘制（七段数码管、刻度条、文字）；无外部字体依赖         │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 Workspace 布局
+
+```
+/me/recorder
+├── Cargo.toml                  # workspace，resolver = "3"，edition 2024
+├── DESIGN.md
+├── AGENTS.md
+├── README.md                   # 构建/运行/参数速查（可选，由 lead 或 app agent 写）
+├── crates/
+│   ├── tuner-core/
+│   │   ├── Cargo.toml
+│   │   └── src/{lib.rs, config.rs, dsp.rs, pitch.rs, hold.rs, audio.rs, pipeline.rs}
+│   └── tuner-app/
+│       ├── Cargo.toml
+│       └── src/{main.rs, app.rs, bridge.rs, theme.rs}
+│           └── widgets/{mod.rs, seven_seg.rs, meter.rs, ...}
+└── docs/
+    └── research.md             # 依赖/API 调研结果（research agent 产出）
+```
+
+workspace 根 `Cargo.toml` 使用 `members = ["crates/tuner-core", "crates/tuner-app"]`，统一 `[workspace.package]`（edition = "2024", version = "0.1.0", license）与 `[workspace.dependencies]` 的版本锁定；子 crate 用 `xxx.workspace = true` 继承。
+
+### 3.2 依赖候选（最终版本/feature 由 research agent 查证后锁定，见 docs/research.md）
+
+- `iced = "0.14"`：`default-features = false`，启用 `wayland`、`canvas`、渲染所需（`wgpu` +/或 `tiny-skia`）、`crisp`、`thread-pool`、`fira-sans`；**绝不启用 `x11`**。
+- `cpal = "0.18"`：音频输入。
+- `rustfft = "6.4"`：FFT。
+- `rtrb` 或等价无锁 SPSC 队列（研究后二选一；要求音频回调里不分配/不阻塞）——如果 API 不可用，退路是 `crossbeam-channel` 有界队列。
+- `clap = "4"`（derive feature）：CLI。
+- `anyhow` / `thiserror`（错误模型，二选一或只用一个）、`log` + `env_logger`（可选）。
+- 测试：无需额外依赖（`std`）。
+
+只允许在子 crate 的 `Cargo.toml` 里追加经过 research 确认的依赖；新增未知 crate 前先用 `cargo add --dry-run` / `cargo doc` 确认版本和 API。
+
+## 4. 线程与数据流
+
+```
+cpal 回调线程（实时）
+  └─ 交错 f32 → Σ(左右声道)/channels 下混
+     └─ SPSC producer.push(f32)        （不分配、不打印、不阻塞）
+pipeline 线程（std::thread）
+  └─ SPSC consumer 批量取样本
+     └─ 维护滑动窗口（默认 N=16384）+ hop 计数（默认 hop=4096）
+        └─ hop 满 → 分析一次 → TunerEngine::process(hop_audio)
+           └─ 更新 HoldState → DisplayState
+              └─ 通过 channel 发给 GUI（无界会积压，用有界 + latest-wins，或 GUI 侧丢弃旧值）
+iced 事件循环线程
+  └─ Subscription 收到 DisplayState → Message → update 存状态 → view 重绘
+```
+
+- 实时回调只做「读交错帧、下混、push」。任何分配/系统调用错误通过预先约定的方式上报（例如原子标志 / 一次性构造的错误发送端）。
+- 采集与处理分离：若 cpal 回调给的帧长度不定，直接推入队列即可，多声道下混在回调内完成（保序）。
+- 设备流采样率未知：`start_capture` 返回实际使用的 `sample_rate`，`TunerEngine` 必须用实际采样率构造。
+- 队列溢出：SPSC 满时丢弃新样本并计数（显示/日志可在退出时报告），不允许阻塞回调。
+
+## 5. 数学定义（必须严格一致）
+
+### 5.1 窗口与窗口函数
+
+- 窗口长度 `N = fft_size`，默认 `16384`，必须为 2 的幂，范围 `[4096, 65536]`。
+- hop 长度 `H = hop_size`，默认 `4096`。
+- 应用 Hann 窗：`w[i] = 0.5 * (1 - cos(2π i / (N - 1)))`，`i = 0..N-1`。
+- 窗口是**最近 N 个单声道样本**；每收集 H 个新样本，窗口左移 H，做一次分析。
+- 采样率 `fs` 取自音频设备实际配置（默认 48000 Hz）。
+
+### 5.2 功率谱与 dBFS
+
+- 对加窗样本做实数 FFT（长度 N），只取 `k = 0..=N/2`（单边谱）。
+- `X[k] = Σ x[i]·w[i]·e^{-2πi ki/N}`；功率 `P[k] = |X[k]|² / (S₁/2)²`，其中 `S₁ = Σ w[i]`（Hann 的相干增益 `S₁ ≈ N/2`）。
+  - 这样 `P[k]` 的量纲是「如果把该 bin 当作纯正弦，振幅平方」；振幅 `a[k] = |X[k]| / (S₁/2)`，满刻度正弦（振幅 1.0）→ `P≈1.0` → 0 dBFS。
+- 频率 `f[k] = k · fs / N`。仅搜索 `min_freq_hz ≤ f[k] ≤ max_freq_hz` 的 bin（默认 60 Hz … 4200 Hz），且 `k ≥ 2`。
+- 峰值 bin `k*` = 该范围内 `P[k]` 最大的 bin。
+- 峰值插值（抛物线、对数功率）：令 `k ∈ {k*-1, k*, k*+1}`，对 `y = ln P` 做三点插值：
+  - `δ = 0.5 · (y[k-1] - y[k+1]) / (y[k-1] - 2y[k] + y[k+1])`，`δ ∈ [-0.5, 0.5]`；
+  - 峰值频率 `f_peak = (k* + δ) · fs / N`；
+  - 若 `k* = 2` 或边界处无法插值，则 `δ = 0`（或退化为只用可用邻居；必须保证 `f_peak` 在范围内）。
+  - 插值后等效功率：`P_peak = P[k*]`（不凭空放大功率；以主 bin 功率为准）。
+- 峰值 dBFS：`dbfs = 10 · log10(max(P_peak, 1e-12))`，钳制到 `[-120.0, 0.0]`？上界不钳（可能 >0 时按实际显示，但输入 f32 归一化后通常 ≤0；为显示稳定，钳到 ≤ +6.0 即可，由实现取 `[-120.0, +6.0]`）。
+- 有效峰判定：若 `dbfs < silence_dbfs`（默认 `-90.0`），视为「无有效信号」，当前帧 `peak = None`。
+
+### 5.3 音高计算（pitch.rs）
+
+以基准 `A4 = a4_hz`（默认 440.0，范围 400..480 Hz，必须 > 0）：
+
+- `midi = 69 + 12 · log2(f / a4_hz)`
+- 最近的整数音高 `m = round(midi)`（四舍五入取整；当 `.5` 时取远离零？统一约定：用 `(midi).round()`，Rust 的 ties-away-from-zero 即可）
+- cents 偏移 `cents = (midi - m) · 100 ∈ [-50, 50]`
+- 音名索引 `idx = m.rem_euclid(12)`，映射 `["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]`
+- 八度 `octave = m.div_euclid(12) - 1`（MIDI 60 = C4，69 = A4）
+- 输出结构：
+  ```rust
+  pub struct PitchInfo {
+      pub freq_hz: f64,      // 输入频率
+      pub midi: f64,
+      pub note: Note,        // 枚举 (C, Cs, D, ... ) 或名字 &'static str
+      pub octave: i32,
+      pub cents: f64,        // [-50, 50]
+      pub name: String,      // 如 "A4" / "C#4"（由 note + octave 生成）
+  }
+  ```
+- 对 `f <= 0` 或非有限值返回 `Result` 错误（或 `Option`），不得 panic。
+- 测试必须覆盖：440→A4, 0 cents；220→A3, 0；880→A5, 0；442 (+7.85 cents，A4)；261.63→C4 0；A4 基准改成 442 时 442→A4 0。
+
+### 5.4 峰值保持 + 无记忆指数衰减（hold.rs）
+
+状态只保留「上一时刻显示的频率与能量」（无记忆）：
+
+```rust
+pub struct HoldState {
+    held: Option<HeldPeak>,      // 上一次显示的频率与能量
+}
+struct HeldPeak { freq_hz: f64, power: f64 } // power 为线性功率（振幅²）
+```
+
+每帧调用 `hold.update(current: Option<Peak>, dt_secs: f64, decay_db_per_sec: f64) -> HoldResult`：
+
+1. 衰减系数 `k = 10^(-decay_db_per_sec · dt / 10)`（能量按 dB 线性衰减：每 `t` 秒能量乘 `10^(-r·t/10)`）。
+2. `decayed_power = held.power · k`（若 `held` 为 `None`，则无衰减项）。
+3. `current_power = current.power`（线性功率，已由 dBFS 定义换算：`power = P_peak` 或同一套「振幅²」量纲；**必须与 held.power 同一量纲**，约定统一用 `P_peak`）。
+4. 比较 `decayed_power` 与 `current_power`：严格 `current_power > decayed_power` 才刷新（相等视为保持旧峰；保持当前频率优先? 约定：相等时保持旧频率，除非 `held` 为 `None`）。
+   - 刷新：`held = current (freq, power)`；
+   - 保持：`held = (旧 freq, decayed_power)`。
+   - 当前帧 `current = None` 时，只能衰减保持；衰减后功率低于静音阈值 `floor_power = 10^(silence_dbfs/10)` 时清空 `held = None`。
+5. `dt_secs`：等于本次 hop 对应的音频时长 `hop_size / sample_rate`（音频时钟，确定性强）。调用方保证 `dt > 0`。
+6. 衰减率 `decay_db_per_sec`：默认 10.0，合法范围 `[0.0, 120.0]`（0 = 永不衰减的 peak-hold；>0 时限幅）。
+7. 输出：
+   ```rust
+   pub struct HoldResult {
+       pub held_freq_hz: Option<f64>,
+       pub held_power: f64,        // 衰减/刷新后的保持能量（线性）
+       pub held_dbfs: f64,         // 10*log10(held_power)，钳到 [-120, +6]
+       pub accepted_current: bool, // 本次是否刷新为当前峰
+   }
+   ```
+8. 边界：`held` 存在但 `freq_hz` 非有限 → 清空。`decay_db_per_sec = 0` 时 k=1。
+
+测试必须覆盖：
+- 强峰、随后弱峰：保持旧频率，能量按 k 衰减，`accepted_current=false`；
+- 弱于衰减后能量相等：保持旧频率；
+- 后续出现更强峰：刷新，`accepted_current=true`；
+- 长时间无信号：衰减到阈值以下清空；
+- dt 累积衰减：两帧各 dt 等于一帧 2·dt（能量相等，`10^(-r·dt/10)` 可乘性）；
+- `decay=0`：永不衰减。
+
+### 5.5 显示状态（pipeline.rs）
+
+每 hop 输出一个 `DisplayState`（或 `Option<DisplayState>`，无声音时可仍输出 `None` 状态供 UI 显示等待）：
+
+```rust
+pub struct DisplayState {
+    pub held_freq_hz: Option<f64>,   // 当前显示频率（保持峰）
+    pub held_dbfs: f64,              // 保持能量（衰减后）dB
+    pub current_freq_hz: Option<f64>,// 本帧最高能量峰频率（原始）
+    pub current_dbfs: f64,           // 本帧最高能量峰 dBFS（钳到 [-120,+6]）
+    pub accepted_current: bool,      // 本帧是否刷新
+    pub pitch: Option<PitchInfo>,    // held_freq_hz 对应的音高信息（无声音时为 None）
+}
+```
+
+- `current_dbfs` 用于 UI 显示的「当前能量最高频率的分贝数」，**无论是否刷新**都报告本帧原始当前峰的 dB；无有效信号时为最低值（如 `-120.0`）并让 UI 以 `current_freq_hz=None` 判定显示 `-- dB`。
+- `held_freq_hz` 对应的 `pitch` 由 `pitch::analyze(held_freq_hz, a4_hz)` 得到。
+- 对外主入口：
+  ```rust
+  pub struct TunerEngine { /* config, sample_rate, analyzer, hold, meter... */ }
+  impl TunerEngine {
+      pub fn new(config: TunerConfig, sample_rate: u32) -> Self;
+      pub fn push_samples(&mut self, mono: &[f32]) -> Vec<DisplayState>; // 每满 hop 产出一个
+      // 也接受单声道块；内部分窗、加窗、FFT、hold、pitch
+  }
+  ```
+  （`Analyzer` 和 `hold` 细节可以内部拆分，不强制暴露。）
+
+## 6. tuner-core 模块接口（契约）
+
+所有接口为 `pub`，结构体字段 `pub`，派生 `Debug, Clone, PartialEq`（能派生的都派生）。错误类型 `AudioError`（`thiserror` 可选，或手写 `Display + Error` 实现）。
+
+- `config.rs`
+  ```rust
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct TunerConfig {
+      pub a4_hz: f64,            // 默认 440.0，合法 [400, 480]
+      pub decay_db_per_sec: f64, // 默认 10.0，合法 [0, 120]
+      pub min_freq_hz: f64,      // 默认 60.0，>= 20
+      pub max_freq_hz: f64,      // 默认 4200.0，> min_freq_hz，<= 20000
+      pub silence_dbfs: f64,     // 默认 -90.0，合法 [-120, -30]
+      pub fft_size: usize,       // 默认 16384，2 的幂，[4096, 65536]
+      pub hop_size: usize,       // 默认 4096，> 0 且 <= fft_size
+  }
+  impl Default for TunerConfig { ... }
+  impl TunerConfig { pub fn validate(&self) -> Result<(), ConfigError>; pub fn from_cli(...)? 不放 clap }
+  ```
+  CLI 参数object放在 tuner-app，用 clap 解析后构造 `TunerConfig` 并校验，错误友好退出（非零退出码）。
+
+- `dsp.rs`
+  ```rust
+  pub struct Peak { pub freq_hz: f64, pub power: f64, pub dbfs: f64, pub bin: usize }
+  pub fn window_function(n: usize) -> Vec<f64>;   // Hann
+  pub struct SpectrumAnalyzer { /* ... precomputed */ }
+  impl SpectrumAnalyzer {
+      pub fn new(fft_size: usize, sample_rate: u32, min_freq_hz: f64, max_freq_hz: f64) -> Result<Self, ConfigError>;
+      pub fn analyze(&mut self, windowed_samples: &[f64]) -> Option<Peak>; // 长度必须 == fft_size，否则错误/panic? 约定 assert 或 debug_assert + 返回 Option
+  }
+  pub fn silence_dbfs() -> f64; // -120.0
+  ```
+  峰值频率用上述对数抛物线插值；结果 `freq_hz` 限制在合法范围。若本帧无有效信号（`dbfs < silence_dbfs`）由 pipeline 判断，`analyze` 返回 `Option<Peak>`（无峰或全是零/NaN → None）。
+
+- `pitch.rs`
+  ```rust
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum Note { C, Cs, D, Ds, E, F, Fs, G, Gs, A, As, B }
+  impl Note { pub fn symbol(self) -> &'static str; }
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct PitchInfo { pub freq_hz: f64, pub midi: f64, pub note: Note, pub octave: i32, pub cents: f64, pub name: String }
+  pub fn analyze(freq_hz: f64, a4_hz: f64) -> Result<PitchInfo, PitchError>;
+  pub fn cents_offset(freq_hz: f64, reference_hz: f64) -> f64; // 1200*log2(f/ref)
+  ```
+  `name` 生成规则：`format!("{}{}", note.symbol(), octave)`。
+
+- `hold.rs` 见 5.4。
+  ```rust
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  pub struct PeakInput { pub freq_hz: f64, pub power: f64 }
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  pub struct HoldResult { ... }
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  pub struct HoldState { held: Option<HeldPeak> }
+  impl HoldState {
+      pub fn new() -> Self;
+      pub fn update(&mut self, current: Option<PeakInput>, dt_secs: f64, decay_db_per_sec: f64, floor_power: f64) -> HoldResult;
+      pub fn decay_factor(decay_db_per_sec: f64, dt_secs: f64) -> f64; // 10^(-r*dt/10)
+  }
+  ```
+
+- `audio.rs`
+  ```rust
+  #[derive(Debug, thiserror::Error 或自定义)]
+  pub enum AudioError { NoInputDevice, DeviceNotFound(String), Stream(String), ... }
+  pub fn input_devices() -> Result<Vec<DeviceInfo>, AudioError>; // DeviceInfo { name: String, is_default: bool, sample_rate_hint: Option<u32> }
+  pub fn default_input_device_name() -> Result<Option<String>, AudioError>;
+  pub struct CaptureHandle { /* stop + Drop 优雅关闭 */ }
+  pub fn start_capture(device_name: Option<&str>) -> Result<(CaptureHandle, u32 /*sample_rate*/), AudioError>;
+  // start_capture 内部：打开设备默认 mono/stereo F32 配置（失败则尝试最接近的可用配置），回调中下混成 mono f32 推入 SPSC
+  // CaptureHandle 提供 take_receiver() -> Receiver 类型（rtrb Consumer）或通过回调闭包。
+  ```
+  设计抉择：**音频回调不直接持有 pipeline**，而是推入 SPSC；`CaptureHandle` 暴露 consumer 给 `bridge.rs` 的 pipeline 线程。由 audio agent 实现并测试枚举+打开默认设备（在无声卡环境下打开可能失败，应给清晰错误提示和测试回退）。
+
+- `pipeline.rs`
+  ```rust
+  pub struct TunerEngine { ... }
+  pub struct DisplayState { ... } // 见 5.5，PitchInfo 引用 tuner-core::pitch::PitchInfo
+  impl TunerEngine {
+      pub fn new(config: TunerConfig, sample_rate: u32) -> Result<Self, ConfigError>;
+      pub fn push_samples(&mut self, mono: &[f32]) -> Vec<DisplayState>;
+      pub fn sample_rate(&self) -> u32;
+  }
+  ```
+  内部：环形窗口 Vec<f64> 长度 N，每 hop 新样本填满触发 analyze（注意填满第一窗需 N 样本，之后每 H 样本一次）；Hop 计数用样本数累计；最初始窗口不足时分析也只能在收集满 N 后进行（首帧延迟 N/fs ≈ 0.34s）。
+  - 为了测试可加 `pub fn process_frame_test...`? 不必；测试用 `push_samples` 流式喂正弦波。
+
+- `lib.rs` re-export 常用类型：`pub use config::TunerConfig; pub use pipeline::{TunerEngine, DisplayState}; ...`
+
+## 7. tuner-app（iced GUI）
+
+### 7.1 依赖与特性
+
+- `iced = { version = "0.14", default-features = false, features = ["wayland", "canvas", "wgpu"|"tiny-skia", "crisp", "thread-pool", "fira-sans"] }`（最终 feature 见 research.md；务必不含 `x11`）。
+- 只用 `iced::widget::canvas` 自绘全部 UI（不用需要图像/字体文件的资源）；文字用 canvas 内 `Text` 绘制（iced 默认 Fira Sans；若只有 canvas 特性，见 research 核对 canvas 文本 API）。
+- 启动：`iced::application(App::new, App::title, App::update, App::view).subscription(App::subscription).theme(App::theme).window(...)`（按 iced 0.14 实际 API；research 确认，例如 0.14 是否用 `iced::application` builder、`window::Settings`）。
+- 窗口：固定大小约 `420 × 560`（逻辑像素，`window::Settings { size: Size::new(420.0, 560.0), resizable: false, ... }`；若 API 不同做等价物），标题 `Recorder Tuner`，`platform_specific` 不强制设置；WAYLAND 专用（编译 feature 已限定）。
+- 无 X11：不得打开 `iced/x11`，不得依赖 `winit/x11`；在 wayland 会话下运行。
+
+### 7.2 app 状态与消息
+
+```rust
+enum Message {
+    Sample(DisplayState),  // bridge 发来
+    ...
+}
+struct App {
+    state: UiState,        // 显示状态（无信号时 None/Idle）
+    error: Option<String>, // 音频初始化错误（UI 顶部/底部红字显示）
+    config: TunerConfig,   // 显示用（a4, decay 等）
+    ...
+}
+```
+- `boot`（`App::new` -> `(App, Task<Message>)`）：解析 CLI（clap），校验；启动 `bridge::spawn(config)` 后台线程；返回订阅与初始状态。若音频启动失败，UI 不崩，显示清晰错误与提示。
+- 订阅：`iced::Subscription` 转发 bridge 的 DisplayState receiver（使用 `iced::stream::channel` 或 `Subscription::run_with_id`，以 research 的 0.14 API 为准）。每次收到值即发 `Message::Sample`；GUI 可做节流（丢弃过旧值，保留最新：bridge/UI 都保留最新）。
+- `view` 用 `canvas::Canvas` 以固定布局绘制，不做复杂 layout；用 `canvas::Program::draw` 里 `Frame` 画：背景、外壳、面板、刻度、七段数字、信息文字。`theme` 使用深色主题。
+
+### 7.3 UI 布局（逻辑坐标基于 420×560，居中）
+
+- 背景：#0B0D0F。外壳圆角矩形：x=30..390, y=30..530，圆角 36，填充 #15181C，描边 #2A3037。内面板：x=55..365, y=55..505，圆角 18，填充 #050607，描边 #1E242B。
+- 刻度条：在面板上部 y≈110 附近，宽 280（x=70..350），高 46：
+  - 40 个竖向小条（每个宽 3.5、间距 3、高按中心朝两侧渐短形成弧形/扇形感，或等高矩形带颜色渐变；实现选简单清楚者）；
+  - 颜色映射：cents=-50 → 绿 #6EE86E；-25 → 黄绿 #B9E84D；0 → 黄 #FFE066；+25 → 橙 #FF9E4A；+50 → 红 #FF5B4D（线性插值得到的 40 段色）；
+  - 左右端标签 `-50` / `+50`（白色小字 12px），顶部中心 `0`（白色 12px）；
+  - 游标：当前显示 cents（钳到 [-50,50]）对应 x 上的一条亮白竖线（宽 3、高 50）+ 上下小三角；若居中 (±5 cents) 时颜色 #EAF6FF。
+- 大数字：七段数码管，显示格式化后的 cents：
+  - 取 `cents_rounded = cents.round()`，钳制到 [-50, 50]（原值可能在 ±50 内，约等于直接取整）。但四舍五入后可能 -50..50。
+  - 格式：符号位 + 最多两位十进制数：`0` 显示 `+0`（或 `0`？定：`0` 显示 `0`，正数 `+` 前缀，负数 `-` 前缀；空格放符号位左边），如 `+7`、`-12`、`0`。显示 3 个 glyph：符号位（`+`/`-`/空）、十位（空或数字）、个位（数字）。例：`7` -> 空, 空, `7`? 为了像截图大数字饱满，规则：`0..9` 显示为 `+0`/`-3`? 不：`7` -> `+` `7`（两位）。统一宽度 3 个 glyph：符号、十位、个位；十位空时留右对齐。这样一位数显示 `+7` 靠右？可。
+  - glyph 尺寸：宽 46、高 88，间距 12；三格总宽 46*3+12*2=162，居中 x≈210 起点 129；y≈165..253。
+  - 段填充色 #DFF1FF（微蓝白）；未亮段 #1B2026；当 |cents| ≤ 5（近似准）：亮段颜色 #C9FFD2（浅绿），5<|cents|≤15 用浅蓝，>15 用 #FFD9A6（暖橙）；超范围（插值后仍 clamp）保持原色。可加外发光矩形（半透明同色描边）。
+  - 七段坐标规则按标准：a=上横, b=右上竖, c=右下竖, d=下横, e=左下竖, f=左上竖, g=中横；每段留 6px 间隙并略带斜边（绘制梯形/圆角矩形即可）。符号 `+` 画成十字（横+竖两条），`-` 画成中间横条，都是短段（同色）。数字 0-9 段映射按标准 7-seg。
+- 音名：大数字下方居中对齐，蓝色 #6FC7FF，24px，`A4` / `C#4` 等；面板左下角小字（对齐截图左下"444Hz"蓝色）显示 Hz：`440.3 Hz`（保留 1 位小数，字号 15px，颜色 #6FC7FF）。面板右下角显示当前峰 dB：`-18.3 dB`（15px，颜色 #7FB7E8）。为防拥挤：信息区域 y≈270..300：左 Hz、中音名（或音名放中间大字）、右 dB。布局定：
+  - 中部音名大字在数码管正下方 y≈275，居中；
+  - 信息行 y≈315：左 `440.3 Hz`、右 `-18.3 dB`。
+- 底部状态行（内面板底部 y≈470）：小字 12px 颜色 #5E6B79：
+  - 正常情况下：`A4=440 Hz · hold -21.4 dB · 10 dB/s`（显示保持能量与配置）；当 `accepted_current=true` 时，可加小圆点/文字 `LIVE` 颜色 #6FC7FF 或状态颜色。
+  - 无信号时：顶部大数字熄灭（全部段暗），刻度游标居中或隐藏，音名 `--`，Hz `---.- Hz`，dB `--.- dB`；状态行 `等待声音…`；若音频错误则显示红字错误详情。
+  - 保持生效（`held_freq_hz != current_freq_hz` 近似）时可显示 `HOLD` 标记（小字/颜色 #FFB454），提升可解释性。
+- 整体可选：外壳底部中央刻字 `RECORD-01` 或 `TUNER`（灰色 12px）。别用参考商品的型号避免混淆；写 `recorder · tuner` 也行。
+
+- 画布只用稳定的 iced 0.14 canvas API：`Frame::fill_rectangle`? research 确认 0.14 实际 API（`canvas::Frame` 方法、`Path`, `Text`, `PlainText` 等）。widget agent 先读 cargo doc / docs.rs 确认。
+
+### 7.4 bridge 与 app 的健壮性
+
+- bridge 线程：`start_capture(None or specified device)` -> 得到 sample_rate 与 receiver；创建 `TunerEngine`；循环：pop 样本批量（可累计 hop），调用 `push_samples`，每次得到 DisplayState 就发送（channel 有界容量 8，满了丢旧/等？用 try_send，满了丢最旧再发，或 GUI 用 latest-wins）。优雅退出：GUI 结束进程时线程随进程终止即可（CaptureHandle Drop 停止流）。不需要处理 SIGINT 特殊。
+- 订阅流不阻塞；若 channel 关闭（capture 线程退出）→ 流结束，UI 显示错误/离线。
+- 命令行参数：
+  - `--reference <Hz>`（默认 440；alias `-r`）；`--decay <dB/s>`（默认 10；alias `-d`）；`--device <name>`（默认系统默认输入）；`--fft-size <N>`（默认 16384）；`--hop-size <H>`（默认 4096）；`--min-freq`（默认 60）；`--max-freq`（默认 4200）；`--silence-db`（默认 -90）；`--list-devices`（打印可用输入设备后退出 0）；`--version`；`--help`。
+  - clap derive；`--list-devices` 时不用初始化 GUI。
+- 错误提示中文或英文？UI 文字英文挺好（A4 / Hz / dB 通用），错误文本中文可以。README 中文。
+
+## 8. 测试与验收（完成定义）
+
+每项都必须可复现（命令与退出码）。
+
+1. `cargo build --workspace`（debug 与 release 至少各一次；release 验证产物运行）。
+2. `cargo test --workspace` 全绿，含：
+   - tuner-core 单元测试：pitch 用例（5.3 列）；hold 用例（5.4 列）；dsp 合成正弦波（精确频率 440、220、1234.5、方波/谐波较小峰、全零、静音、边界）验证频率误差、dBFS 合理；pipeline 端到端：合成正弦流经 `TunerEngine` 输出 DisplayState 验证。
+   - tuner-app 中纯函数测试：cents 格式化、格式化 Hz/dB 字符串（如 `format_cents`, `format_hz`, `format_db`）；canvas 绘制可在测试里不崩溃（能测则测）。
+3. `cargo doc --workspace --no-deps` 无 warning（陌生的 crate API 通过 `cargo doc` 打开确认）。
+4. `cargo clippy --workspace --all-targets -- -D warnings` 全绿（或给出无法避免的允许列表理由）。
+5. 运行验证（如果环境有 Wayland 显示与音频源）：
+   - `cargo run -p tuner-app -- --list-devices` 输出设备列表；
+   - 构建 release 后实际启动 GUI 一段时间（在有 wayland session 下），确认收到音频帧/无 panic；如果无可用显示器/GPU，记录限制并做 headless 管道测试替代（例如额外写一个 `--headless-dry-run`? 不必；可用测试代替）。**不要求必须开 GUI**，但尽量验证。若使用 PipeWire null-sink 生成正弦测试信号可做端到端验证（`pactl load-module module-null-sink` + `paplay` 正弦文件；谨慎，不破坏用户设置，验证后卸载模块）。
+6. 确认依赖树里没有 x11 后端：`cargo tree -p tuner-app -e features`/`cargo tree -i x11` 中无 `x11`/`x11-dl` 依赖（iced-winit 的 wayland feature 不应引入）；如果 wayland feature 强制依赖 x11，则报告并把方案调整写回 DESIGN.md。
+7. 文档：README.md（构建、运行、参数、限制）；DESIGN.md/AGENTS.md 与实现同步。
+
+## 9. 里程碑
+
+- M0（lead）：DESIGN.md + AGENTS.md；环境探测。
+- M1（并行）：core agent → `crates/tuner-core` 全实现 + 测试；research agent → `docs/research.md`（iced 0.14 / cpal 0.18 / rustfft / SPSC / clap API，含最小可编译示例与 feature 结论）。
+- M2：ui agent → `crates/tuner-app` 全实现（依赖 M1 产物与 research 文档）。
+- M3：qa agent → 构建、测试、clippy、doc、headless/真实运行冒烟、依赖树检查，产出 `docs/qa-report.md`；lead 审阅修复与集成。
+- M4：README、最终提交（identity 按系统规则）。
