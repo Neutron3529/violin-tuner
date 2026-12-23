@@ -1,0 +1,23 @@
+[package]
+name = "pitch-meter"
+version = "0.1.0"
+edition = "2024"
+publish = ["crates-io"]
+
+[dependencies]
+# GUI：仅 Wayland，不启用 x11（FR-8）
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "wayland",
+    "crisp",
+    "web-colors",
+    "thread-pool",
+    # 音分计自定义 widget 需要 canvas（AGENTS.md 第 3 节允许）
+    "canvas",
+] }
+# 麦克风采集：Linux 默认 ALSA 后端
+cpal = "0.18"
+# FFT 与复数运算
+rustfft = "6.4"
+num-complex = "0.4"
