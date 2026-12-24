@@ -16,6 +16,8 @@
   - 显示当前（保持后）音高的 Hz 数；
   - 显示当前能量最高频率的分贝数（dB）；
   - 可选显示衰减保持能量的 dB，便于观察 hold 行为。
+- 交互式在界面内切换输入音源（不必每次启动都用 `--device`）；
+- 交互式在界面内增减 A4 基准频率（步长 1 Hz，合法范围 `[400, 480]`，如 440 → 432）。
 - 显示频率采用「峰值保持 + 指数衰减」：比较「上一时刻显示的频率能量 × 衰减」与「当前窗口最高能量峰的能量」，两者中更大者决定显示保持旧频率还是刷新为当前频率；衰减率可调，默认每秒 10 dB。
 - 图形层只支持 Wayland（不启用 X11 后端）。
 - 所有代码相关工作由子 agent 完成（见 AGENTS.md）。
@@ -227,6 +229,7 @@ pub struct DisplayState {
   pub struct TunerEngine { /* config, sample_rate, analyzer, hold, meter... */ }
   impl TunerEngine {
       pub fn new(config: TunerConfig, sample_rate: u32) -> Result<Self, ConfigError>;
+      pub fn set_a4_hz(&mut self, a4_hz: f64) -> Result<(), ConfigError>; // 仅更新音高参考（不重开音频、不清空 hold）
       pub fn push_samples(&mut self, mono: &[f32]) -> Vec<DisplayState>; // 每满 hop 产出一个
       // 也接受单声道块；内部分窗、加窗、FFT、hold、pitch
   }
@@ -322,6 +325,7 @@ pub struct DisplayState {
   pub struct DisplayState { ... } // 见 5.5，PitchInfo 引用 tuner-core::pitch::PitchInfo
   impl TunerEngine {
       pub fn new(config: TunerConfig, sample_rate: u32) -> Result<Self, ConfigError>;
+      pub fn set_a4_hz(&mut self, a4_hz: f64) -> Result<(), ConfigError>;
       pub fn push_samples(&mut self, mono: &[f32]) -> Vec<DisplayState>;
       pub fn sample_rate(&self) -> u32;
   }
@@ -380,6 +384,10 @@ struct App {
   - 正常情况下：`A4=440 Hz · hold -21.4 dB · 10 dB/s`（显示保持能量与配置）；当 `accepted_current=true` 时，可加小圆点/文字 `LIVE` 颜色 #6FC7FF 或状态颜色。
   - 无信号时：顶部大数字熄灭（全部段暗），刻度游标居中或隐藏，音名 `--`，Hz `---.- Hz`，dB `--.- dB`；状态行 `waiting for sound...`；若音频错误则显示红字错误详情。
   - 保持生效（`held_freq_hz != current_freq_hz` 近似）时可显示 `HOLD` 标记（小字/颜色 #FFB454），提升可解释性。
+- 交互控制行（新增，详情见 §7.6）：信息行下方 y≈338..392 放两行可点击控件，不与错误文本（y=420）和状态行（y=472）冲突：
+  - 音源切换行：左按钮 `<` 命中区 x∈[70,102)、y∈[338,362)；右按钮 `>` 命中区 x∈[318,350)、y∈[338,362)；中间 11px COL_TEXT 文字居中于 (210, 345)，内容 `Device i/n: <设备名>`（i 为 1 起始；`device_index=None` 时显示 `Device -/n`），名字超过约 26 个 ASCII 字符时截断并加 `...`；
+  - A4 基准行：左按钮 `-1` 命中区 x∈[70,116)、y∈[368,392)；右按钮 `+1` 命中区 x∈[304,350)、y∈[368,392)；中间 13px COL_TEXT 文字居中于 (210, 376)，内容 `A4 = 440.0 Hz`（格式 `{:.1}`）；
+  - 按钮为圆角小矩形（圆角 6，填充 COL_SHELL、描边 COL_SHELL_STROKE，文字 COL_TEXT）；`device_count <= 1` 时设备箭头禁用（文字 COL_TEXT_DIM，点击不产生动作）；悬停按钮时 `mouse_interaction` 可返回指针手型（可选）。
 - 整体可选：外壳底部中央刻字 `RECORD-01` 或 `TUNER`（灰色 12px）。别用参考商品的型号避免混淆；写 `recorder · tuner` 也行。
 
 - **所有 canvas 文本只用英文/ASCII**（iced 默认 Fira Sans 不含中文字形，避免豆腐块）；仅命令行帮助/错误说明可中文。
@@ -402,14 +410,43 @@ struct App {
   - u32 颜色常量：`COL_BG=0x0B0D0F, COL_SHELL=0x15181C, COL_SHELL_STROKE=0x2A3037, COL_PANEL=0x050607, COL_PANEL_STROKE=0x1E242B, COL_LED_ON=0xDFF1FF, COL_LED_OFF=0x1B2026, COL_TEXT=0xE8F1F8, COL_TEXT_DIM=0x5E6B79, COL_NOTE=0x6FC7FF, COL_OK=0xC9FFD2, COL_WARN=0xFFD9A6, COL_ERROR=0xFF5B4D, COL_HOLD=0xFFB454, COL_METER_GREEN=0x6EE86E, COL_METER_YELLOW=0xFFE066, COL_METER_ORANGE=0xFF9E4A, COL_METER_RED=0xFF5B4D, COL_CURSOR=0xEAF6FF`；
   - `WIN_W: f32 = 420.0`, `WIN_H: f32 = 560.0`。
 - `fmt.rs`（ui-app 所有）：`format_cents(f64)->String`（非有限→"0"；round 后钳 [-50,50]；0→"0"；正→"+7"；负→"-12"）、`format_hz(f64)->String`（"440.0 Hz"）、`format_db(f64)->String`（"-18.3 dB"）。
-- `app.rs`（ui-app 所有）：`#[derive(Debug, Clone)] pub enum Message { Sample(DisplayState), Error(String) }`。
+- `app.rs`（ui-app 所有）：`#[derive(Debug, Clone)] pub enum Message { Sample(DisplayState), Error(String), DevicePrev, DeviceNext, ReferenceStep(i32) }`（ReferenceStep 的 i32 为 ±1；App 收到后按步长增减 A4）。
 - `widgets/`（ui-widgets 所有）：
   ```rust
   #[derive(Debug, Clone)]
-  pub struct TunerView { pub display: Option<tuner_core::DisplayState>, pub error: Option<String>, pub config: tuner_core::TunerConfig }
+  pub struct TunerView {
+      pub display: Option<tuner_core::DisplayState>,
+      pub error: Option<String>,
+      pub config: tuner_core::TunerConfig, // a4_hz 等来自 App 实时配置
+      pub device_label: String,            // 当前音源显示名（如 Default Audio Device / HD-Audio Generic...）
+      pub device_index: Option<usize>,     // 当前在设备列表中的下标；None=未能对应列举条目
+      pub device_count: usize,             // 可用设备总数（<=1 时禁用箭头）
+  }
   pub fn tuner_canvas(view: TunerView) -> iced::Element<'static, crate::app::Message>;
   ```
-  `app.rs` 的 `view` 直接 `widgets::tuner_canvas(TunerView { display, error, config })`；widgets 可用 `crate::theme` / `crate::fmt` / `crate::app::Message`。三格七段解析规则：`'+7'`→['+',' ','7']、`'-12'`→['-','1','2']、`'0'`→[' ',' ','0']、`'+44'`→['+','4','4']。
+  `app.rs` 的 `view` 构造完整 `TunerView`（含 device 字段）后调用 `widgets::tuner_canvas(...)`；widgets 可用 `crate::theme` / `crate::fmt` / `crate::app::Message`。widgets 内部须有可单元测试的命中函数：`action_at(point: Point, view: &TunerView) -> Option<Message>`，与绘制按钮的坐标一致。三格七段解析规则：`'+7'`→['+',' ','7']、`'-12'`→['-','1','2']、`'0'`→[' ',' ','0']、`'+44'`→['+','4','4']。
+
+### 7.6 交互：音源切换与 A4 基准实时微调
+
+**事件机制（iced 0.14 已核对源码）**：`canvas::Event = iced_core::event::Event`；仅 `Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))` 触发点击；`mouse::Cursor::position_in(bounds)` 返回画布内本地坐标（0..420 / 0..560）。`Program::update(&self, _state, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<Message>>` 命中按钮时返回 `Some(canvas::Action::Output(Message::...))`（iced_runtime `Action::Output(T)` 是消息输出变体）；未命中返回 `None`。点击位置先经 `action_at(point: LocalPoint, view)`（本地坐标 Point）判定，按钮坐标必须与 §7.3 的绘制坐标同源。
+
+**音源切换（App/bridge 侧）**：
+- App 启动时读取 `tuner_core::input_devices()`（失败时 `devices = vec![]`，不阻断，仍尝试默认采集）；保存 `devices: Vec<DeviceInfo>`、`device_index: Option<usize>`、`device_label: String`。
+  - 若 `--device Some(name)`：在 `devices` 中先忽略大小写精确匹配，再忽略大小写包含匹配；找到 → `device_index=Some(idx)`、`device_label=规范设备名`；找不到 → `None`、label=用户请求名（采集本就会失败并显示错误）。
+  - 若 `--device None`：若存在 `is_default=true` 条目 → `Some(该下标)`、label 取其名（如 `Default Audio Device`）；否则 `None`、label=`Default Input`。
+  - `device_count = devices.len()`；列表可能含 ALSA 插件/虚拟设备，切换时照列表轮转（含默认条目）。
+- `Message::DevicePrev/DeviceNext`：若 `devices.len() <= 1` 直接忽略；否则下一索引：`None` + Next → `Some(0)`；`None` + Prev → `Some(len-1)`；`Some(i)` → `Some((i+1)%len)` / `Some((i+len-1)%len)`。切换设备：先停止并丢弃旧 Bridge（`stop()` 再 drop；旧订阅流随之结束），再用新设备名 `Some(name)` 与当前 `self.config` 调用 `bridge::spawn`；成功则 `bridge=Some(new)`、清空 `error`、`display=None`、更新 `device_index/device_label`；失败则 `bridge=None`、`display=None`、`error=Some("Audio initialization failed: …")`（沿用瞬态提示规则）。新 `BridgeSource` 身份改变，`Subscription::run_with` 自动重建订阅。该切换在 `update` 中同步执行可接受（正常切换毫秒级；遇瞬态失败最多约 1.1s 等待），无需额外任务 API。失败后箭头仍可继续切换其它设备。
+- `update` 中同步 `stop` 旧 Bridge 必须在 `spawn` 之前，确保旧音频线程/流释放后再打开新流，避免设备占用。
+
+**A4 基准实时微调（core/bridge/App 侧）**：
+- `TunerEngine::set_a4_hz(&mut self, a4_hz: f64) -> Result<(), ConfigError>`：校验有限且在 `[400, 480]`；仅更新 `self.config.a4_hz`，不重建 `SpectrumAnalyzer`、不清空 `HoldState`；之后每个 hop 的 `pitch::analyze(held_freq_hz, new_a4)` 使用新基准（已保持中的频率也在下一 hop 用新基准重算）。
+- bridge 控制通道：Bridge 持有 crossbeam channel 命令发送端（容量 ≥ 8 均可），命令 `BridgeCommand::SetA4(f64)`；pipeline 线程每轮 `try_recv()` 处理，`SetA4` 调 `engine.set_a4_hz`，校验失败则发布 `Message::Error(error.to_string())`。`Bridge::set_reference(&self, a4_hz: f64) -> Result<(), String>` 发送命令（通道断开返回错误字符串）；不重开音频、不清空保持状态。
+- `Message::ReferenceStep(delta: i32)`：忽略 delta=0；`new = (config.a4_hz + delta as f64)` 钳到 `[400.0, 480.0]`；若与旧值相同不做动作；否则 `self.config.a4_hz = new`，控制行/状态行立即显示新值，若存在 Bridge 则 `set_reference(new)`；下个 hop 的 pitch 反映新基准（最多约一个 hop 间隔）。步长 1 Hz，点击 8 次 440 → 432；边界 400/480 点击保持原值不报错。
+- 注意：`DisplayState` 的 pitch 是上一 hop 以旧/新基准计算的混合过渡期，UI 显示以下一帧为准；控制行显示的是 App 当前配置值（立即）。
+
+**可测纯函数与测试（实现必须包含）**：
+- App 侧：设备轮转索引（`None`、`Some(i)`、len=0/1/3、正反向回绕）、A4 Step 的钳制与边界不变（440→441/439、400-1→400、480+1→480）；`TunerEngine::set_a4_hz` 由 core 测试（拒绝非法值；同一音频流 440→432 后 440 Hz 对应约 +31.8 cents、432 Hz 对应 0；既有 hold 状态不被清空）。
+- widgets 侧：`action_at` 命中四个按钮返回正确 Message（DevicePrev/DeviceNext/ReferenceStep(-1)/ReferenceStep(1)）、点按钮外返回 None；`device_count <= 1` 时设备箭头不产生动作而 Reference 按钮仍生效；绘制与命中坐标同源。
 
 ## 8. 测试与验收（完成定义）
 
@@ -417,8 +454,8 @@ struct App {
 
 1. `cargo build --workspace`（debug 与 release 至少各一次；release 验证产物运行）。
 2. `cargo test --workspace` 全绿，含：
-   - tuner-core 单元测试：pitch 用例（5.3 列）；hold 用例（5.4 列）；dsp 合成正弦波（精确频率 440、220、1234.5、方波/谐波较小峰、全零、静音、边界）验证频率误差、dBFS 合理；pipeline 端到端：合成正弦流经 `TunerEngine` 输出 DisplayState 验证。
-   - tuner-app 中纯函数测试：cents 格式化、格式化 Hz/dB 字符串（如 `format_cents`, `format_hz`, `format_db`）；canvas 绘制可在测试里不崩溃（能测则测）。
+   - tuner-core 单元测试：pitch 用例（5.3 列）；hold 用例（5.4 列）；dsp 合成正弦波（精确频率 440、220、1234.5、方波/谐波较小峰、全零、静音、边界）验证频率误差、dBFS 合理；pipeline 端到端：合成正弦流经 `TunerEngine` 输出 DisplayState 验证；`set_a4_hz` 拒绝非法基准、实时切到 432 后 440 Hz 对应约 +31.8 cents 且 432 Hz 为 0、且不清空既有 hold。
+   - tuner-app 中纯函数测试：cents 格式化、格式化 Hz/dB 字符串（如 `format_cents`, `format_hz`, `format_db`）；设备轮转索引（None/Some、len=0/1/3、回绕）；ReferenceStep 的钳制与边界不变；`action_at` 命中四个按钮返回各自 Message、按钮外返回 None、`device_count<=1` 时设备箭头禁用而 Reference 仍有效；canvas 绘制可在测试里不崩溃（能测则测）。
 3. `cargo doc --workspace --no-deps` 无 warning（陌生的 crate API 通过 `cargo doc` 打开确认）。
 4. `cargo clippy --workspace --all-targets -- -D warnings` 全绿（或给出无法避免的允许列表理由）。
 5. 运行验证（如果环境有 Wayland 显示与音频源）：

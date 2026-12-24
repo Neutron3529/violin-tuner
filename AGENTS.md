@@ -11,6 +11,7 @@
 | 核心实现 | `core` | 实现 `crates/tuner-core` 全部代码与单元测试；建 workspace 根 Cargo.toml（依赖由 research 结论锁定或先用候选版本）；`cargo test -p tuner-core` 必须全绿 | `crates/tuner-core/**`、根 `Cargo.toml` |
 | 界面实现 | `ui` | 实现 `crates/tuner-app`（iced 仅 Wayland）、CLI、bridge、canvas 自绘 UI、`main.rs`；`cargo build -p tuner-app` 必须成功，不得启用 x11 | `crates/tuner-app/**`、README.md（如需，与 lead 协调） |
 | 质量验证 | `qa` | 独立验证：`cargo build`（debug/release）、`cargo test --workspace`、`cargo clippy -- -D warnings`、`cargo doc`、依赖树 x11 检查、headless/真实运行冒烟；发现问题回报 lead 并由对应实现 agent 修复（qa 不直接大改业务代码） | `docs/qa-report.md` |
+| 增量功能 | `feature`（按需派生） | 应用 lead 指定的一组跨 crate 文件（如 tuner-core 的 pipeline.rs + tuner-app 的 bridge.rs/app.rs/widgets/mod.rs），按 DESIGN.md 新增需求实现并测试；并发名额受限时允许单 agent 跨边界写入，由 lead 审阅 | 见 lead 派发说明 |
 
 代码相关的文件（Cargo.toml、*.rs、依赖、构建脚本）**只由子 agent 写**；lead 只写/改 `DESIGN.md`、`AGENTS.md`、`README.md`、`docs/research.md` 的审阅意见以及做集成判断/最终 git 提交。（research/qa 也写 `docs/` 下的笔记与报告。）
 
@@ -25,6 +26,7 @@
 | `crates/tuner-core/**` | core |
 | `crates/tuner-app/**` | ui |
 
+- 增量功能（界面内切换音源、实时 A4 基准等）由 lead 派发 `feature` agent：其写入范围以派发说明为准，可同时包含 `crates/tuner-core/src/pipeline.rs` 与 `crates/tuner-app/src/{bridge,app,widgets/mod}.rs` 等指定文件；并发名额受限时允许单 agent 跨边界写入，lead 负责审阅集成。其余所有权规则不变。
 - 子 agent **不要**执行 `git commit` / `git checkout` / 改历史；提交由 lead 统一做。工作区 `target/` 与 `**/Cargo.lock` 已在 `.gitignore`，不要提交。
 - 不删除/覆盖不属于自己边界的文件；发现他人文件有缺陷 → 回报 lead（附文件、行号、现象），不要越界直接改。
 - 不要修改仓库或全局 git 配置。
