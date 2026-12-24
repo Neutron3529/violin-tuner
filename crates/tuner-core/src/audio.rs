@@ -212,10 +212,24 @@ fn merge_default_device(
     enumerated
 }
 
+/// Keep only the device records that are listable to the user.
+///
+/// Every record reporting a known default input sample rate is kept, and the system default
+/// entry is always kept even when its sample rate hint is unknown. Records that are neither
+/// default nor report a sample rate hint are dropped. Relative order is preserved.
+fn retain_listable_devices(records: Vec<DeviceRecord>) -> Vec<DeviceRecord> {
+    records
+        .into_iter()
+        .filter(|record| record.is_default || record.sample_rate_hint.is_some())
+        .collect()
+}
+
 /// Enumerate available audio input devices.
 ///
 /// The returned list reflects the system default input device: when the default's reported name
 /// is not present among the enumerated devices, an entry with `is_default = true` is appended.
+/// Only the default entry and non-default entries with a known sample rate hint are listed;
+/// non-default devices whose sample rate cannot be queried are filtered out.
 pub fn input_devices() -> Result<Vec<DeviceInfo>, AudioError> {
     let host = cpal::default_host();
     let default = host
@@ -227,10 +241,12 @@ pub fn input_devices() -> Result<Vec<DeviceInfo>, AudioError> {
     let enumerated = devices
         .map(|device| DeviceRecord::from_device(&device))
         .collect();
-    Ok(merge_default_device(enumerated, default)
-        .into_iter()
-        .map(DeviceRecord::into_info)
-        .collect())
+    Ok(
+        retain_listable_devices(merge_default_device(enumerated, default))
+            .into_iter()
+            .map(DeviceRecord::into_info)
+            .collect(),
+    )
 }
 
 /// Name of the system default input device, or `None` when there is none.
@@ -756,6 +772,7 @@ mod tests {
             Ok(devices) => {
                 for d in &devices {
                     assert!(!d.name.is_empty());
+                    assert!(d.is_default || d.sample_rate_hint.is_some());
                 }
                 assert!(devices.iter().filter(|d| d.is_default).count() <= 1);
             }
@@ -882,6 +899,135 @@ mod tests {
         let merged = merge_default_device(enumerated, None);
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().all(|d| !d.is_default));
+    }
+
+    #[test]
+    fn retain_listable_keeps_default_without_sample_rate_hint() {
+        let records = vec![
+            DeviceRecord {
+                is_default: true,
+                ..record("Default Audio Device", Some("alsa:default"), None)
+            },
+            record(
+                "HD-Audio Generic, ALC274 Analog",
+                Some("alsa:hw0"),
+                Some(48_000),
+            ),
+            record("PipeWire Sound Server", Some("alsa:pipewire"), Some(48_000)),
+        ];
+        let filtered = retain_listable_devices(records);
+
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered[0].name, "Default Audio Device");
+        assert!(filtered[0].is_default);
+        assert_eq!(filtered[0].sample_rate_hint, None);
+        assert_eq!(filtered[1].name, "HD-Audio Generic, ALC274 Analog");
+        assert_eq!(filtered[2].name, "PipeWire Sound Server");
+    }
+
+    #[test]
+    fn retain_listable_drops_non_default_unknown_and_keeps_known_in_order() {
+        let records = vec![
+            record("Discard all samples", Some("alsa:snoop"), Some(48_000)),
+            record("HD-Audio Generic, ALC274 Analog", Some("alsa:hw0"), None),
+            record("JACK", Some("alsa:jack"), Some(48_000)),
+            record("HD-Audio Generic, ACC2X", Some("alsa:hw1"), None),
+            DeviceRecord {
+                is_default: true,
+                ..record("Default Audio Device", Some("alsa:default"), Some(48_000))
+            },
+        ];
+        let filtered = retain_listable_devices(records);
+        let names: Vec<&str> = filtered.iter().map(|r| r.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec!["Discard all samples", "JACK", "Default Audio Device"]
+        );
+        assert!(filtered[2].is_default);
+        assert_eq!(filtered[2].sample_rate_hint, Some(48_000));
+        assert_eq!(filtered.iter().filter(|r| r.is_default).count(), 1);
+    }
+
+    #[test]
+    fn retain_listable_after_merge_filters_unknown_non_defaults() {
+        let enumerated = vec![
+            record("HD-Audio Generic, ALC274 Analog", Some("alsa:hw0"), None),
+            record(
+                "HD-Audio Generic, ALC274 Analog",
+                Some("alsa:hw1"),
+                Some(48_000),
+            ),
+            record("PipeWire Sound Server", Some("alsa:pipewire"), Some(48_000)),
+            record("JACK", Some("alsa:jack"), None),
+        ];
+        let default = record("Default Audio Device", Some("alsa:default"), None);
+        let merged = merge_default_device(enumerated, Some(default));
+        assert_eq!(merged.iter().filter(|r| r.is_default).count(), 1);
+
+        let filtered = retain_listable_devices(merged);
+        let names: Vec<&str> = filtered.iter().map(|r| r.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "HD-Audio Generic, ALC274 Analog",
+                "PipeWire Sound Server",
+                "Default Audio Device"
+            ]
+        );
+        assert!(
+            filtered
+                .iter()
+                .all(|r| r.is_default || r.sample_rate_hint.is_some())
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .filter(|r| r.sample_rate_hint.is_none())
+                .count(),
+            1
+        );
+        assert!(filtered[2].is_default);
+        assert_eq!(filtered[2].sample_rate_hint, None);
+        assert_eq!(filtered.iter().filter(|r| r.is_default).count(), 1);
+    }
+
+    #[test]
+    fn retain_listable_after_merge_keeps_marked_default_without_hint() {
+        let enumerated = vec![
+            record("Default Audio Device", Some("alsa:default"), None),
+            record("PipeWire Sound Server", Some("alsa:pipewire"), Some(48_000)),
+            record("JACK", Some("alsa:jack"), None),
+            record(
+                "HD-Audio Generic, ALC274 Analog",
+                Some("alsa:hw0"),
+                Some(48_000),
+            ),
+        ];
+        let default = record("Default Audio Device", Some("alsa:default"), None);
+        let merged = merge_default_device(enumerated, Some(default));
+        assert_eq!(merged.iter().filter(|r| r.is_default).count(), 1);
+
+        let filtered = retain_listable_devices(merged);
+        let names: Vec<&str> = filtered.iter().map(|r| r.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "Default Audio Device",
+                "PipeWire Sound Server",
+                "HD-Audio Generic, ALC274 Analog"
+            ]
+        );
+        assert!(filtered[0].is_default);
+        assert_eq!(filtered[0].sample_rate_hint, None);
+        assert!(
+            filtered
+                .iter()
+                .all(|r| r.is_default || r.sample_rate_hint.is_some())
+        );
+        assert_eq!(filtered.iter().filter(|r| r.is_default).count(), 1);
     }
 
     #[test]

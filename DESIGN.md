@@ -317,7 +317,7 @@ pub struct DisplayState {
       pub fn is_disconnected(&self) -> bool;
   }
   ```
-  设计抉择：**音频回调不直接持有 pipeline**，而是 crossbeam-channel 有界队列 `try_send`（满则丢弃并计数，回调无分配/打印/阻塞）；`CaptureHandle::reader()` 交给 `bridge.rs` 的 pipeline 线程；`CaptureHandle` 留在 bridge 持有，Drop 停止并 join worker（worker 线程持有 !Send 的 cpal::Stream）。设备匹配：先判忽略大小写的 `default` / 默认设备名 → 系统默认输入设备（cpal ALSA 的默认设备描述名为 `Default Audio Device`，通常不在枚举结果中）；否则精确名优先、其次大小写不敏感的包含匹配；找不到返回 `DeviceNotFound`（附可用设备名）。`input_devices()` 会把默认设备并入列表（同 id 条目原地标 `is_default=true`，否则追加一条），保证列表有且仅有一个 `(default)`。打开失败返回清晰错误，且在 GUI 启动失败时同时打印到 stderr。
+  设计抉择：**音频回调不直接持有 pipeline**，而是 crossbeam-channel 有界队列 `try_send`（满则丢弃并计数，回调无分配/打印/阻塞）；`CaptureHandle::reader()` 交给 `bridge.rs` 的 pipeline 线程；`CaptureHandle` 留在 bridge 持有，Drop 停止并 join worker（worker 线程持有 !Send 的 cpal::Stream）。设备匹配：先判忽略大小写的 `default` / 默认设备名 → 系统默认输入设备（cpal ALSA 的默认设备描述名为 `Default Audio Device`，通常不在枚举结果中）；否则精确名优先、其次大小写不敏感的包含匹配；找不到返回 `DeviceNotFound`（附可用设备名）。`input_devices()` 会把默认设备并入列表（同 id 条目原地标 `is_default=true`，否则追加一条），保证列表有且仅有一个 `(default)`；随后用 `retain_listable_devices` 过滤：只保留 `is_default` 或 `sample_rate_hint.is_some()` 的条目（除默认设备外，拿不到采样率提示的设备从列表隐藏；默认设备即使 hint=None 也保留；保持相对顺序）。显式 `--device <名字>` 的解析行为不变。打开失败返回清晰错误，且在 GUI 启动失败时同时打印到 stderr。
 
 - `pipeline.rs`
   ```rust
@@ -436,7 +436,7 @@ struct App {
 - App 启动时读取 `tuner_core::input_devices()`（失败时 `devices = vec![]`，不阻断，仍尝试默认采集）；保存 `devices: Vec<DeviceInfo>`、`device_index: Option<usize>`、`device_label: String`。
   - 若 `--device Some(name)`：在 `devices` 中先忽略大小写精确匹配，再忽略大小写包含匹配；找到 → `device_index=Some(idx)`、`device_label=规范设备名`；找不到 → `None`、label=用户请求名（采集本就会失败并显示错误）。
   - 若 `--device None`：若存在 `is_default=true` 条目 → `Some(该下标)`、label 取其名（如 `Default Audio Device`）；否则 `None`、label=`Default Input`。
-  - `device_count = devices.len()`；列表可能含 ALSA 插件/虚拟设备，切换时照列表轮转（含默认条目）。
+  - `device_count = devices.len()`；列表来自已过滤的 `input_devices()`（除 default 外只保留可查询到采样率提示的设备；仍可能含可查询采样率的 ALSA 插件/虚拟设备与重复条目），切换照过滤后的列表轮转（含默认条目）。
 - `Message::DevicePrev/DeviceNext`：若 `devices.len() <= 1` 直接忽略；否则下一索引：`None` + Next → `Some(0)`；`None` + Prev → `Some(len-1)`；`Some(i)` → `Some((i+1)%len)` / `Some((i+len-1)%len)`。切换设备：先停止并丢弃旧 Bridge（`stop()` 再 drop；旧订阅流随之结束），再用新设备名 `Some(name)` 与当前 `self.config` 调用 `bridge::spawn`；成功则 `bridge=Some(new)`、清空 `error`、`display=None`、更新 `device_index/device_label`；失败则 `bridge=None`、`display=None`、`error=Some("Audio initialization failed: …")`（沿用瞬态提示规则）。新 `BridgeSource` 身份改变，`Subscription::run_with` 自动重建订阅。该切换在 `update` 中同步执行可接受（正常切换毫秒级；遇瞬态失败最多约 1.1s 等待），无需额外任务 API。失败后箭头仍可继续切换其它设备。
 - `update` 中同步 `stop` 旧 Bridge 必须在 `spawn` 之前，确保旧音频线程/流释放后再打开新流，避免设备占用。
 
@@ -457,7 +457,7 @@ struct App {
 
 1. `cargo build --workspace`（debug 与 release 至少各一次；release 验证产物运行）。
 2. `cargo test --workspace` 全绿，含：
-   - tuner-core 单元测试：pitch 用例（5.3 列）；hold 用例（5.4 列）；dsp 合成正弦波（精确频率 440、220、1234.5、方波/谐波较小峰、全零、静音、边界）验证频率误差、dBFS 合理；pipeline 端到端：合成正弦流经 `TunerEngine` 输出 DisplayState 验证；`set_a4_hz` 拒绝非法基准、实时切到 432 后 440 Hz 对应约 +31.8 cents 且 432 Hz 为 0、且不清空既有 hold。
+   - tuner-core 单元测试：pitch 用例（5.3 列）；hold 用例（5.4 列）；dsp 合成正弦波（精确频率 440、220、1234.5、方波/谐波较小峰、全零、静音、边界）验证频率误差、dBFS 合理；pipeline 端到端：合成正弦流经 `TunerEngine` 输出 DisplayState 验证；`set_a4_hz` 拒绝非法基准、实时切到 432 后 440 Hz 对应约 +31.8 cents 且 432 Hz 为 0、且不清空既有 hold；`input_devices()` 过滤：默认 hint=None 保留、非默认 hint=None 剔除、已知 hint 保留且顺序不变、merge 后仍最多一个 default。
    - tuner-app 中纯函数测试：cents 格式化、格式化 Hz/dB 字符串（如 `format_cents`, `format_hz`, `format_db`）；设备轮转索引（None/Some、len=0/1/3、回绕）；ReferenceStep 的钳制与边界不变；ReferenceSet 合法小数与越界/非有限忽略；`parse_reference_input`（432.5 / 432. / 400 / 480 接受；空、2 位小数、越界拒绝）；编辑态键入（逗号规范化、1 位小数上限、≤5 字符）、Backspace 首字符全替换、Enter 提交/非法保留提示、Esc/点外取消、编辑中点击按钮取消草稿并派发按钮；`action_at` 命中四个按钮返回各自 Message、按钮外返回 None、`device_count<=1` 时设备箭头禁用而 Reference 仍有效；canvas 绘制可在测试里不崩溃（能测则测）。
 3. `cargo doc --workspace --no-deps` 无 warning（陌生的 crate API 通过 `cargo doc` 打开确认）。
 4. `cargo clippy --workspace --all-targets -- -D warnings` 全绿（或给出无法避免的允许列表理由）。
