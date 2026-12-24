@@ -15,7 +15,8 @@ use iced::futures::SinkExt;
 use iced::futures::StreamExt;
 use iced::futures::stream::BoxStream;
 use tuner_core::{
-    CAPTURE_QUEUE_CAPACITY, CaptureHandle, CaptureReader, TunerConfig, TunerEngine, start_capture,
+    AudioError, CAPTURE_QUEUE_CAPACITY, CaptureHandle, CaptureReader, TunerConfig, TunerEngine,
+    start_capture,
 };
 
 use crate::app::Message;
@@ -148,11 +149,72 @@ impl Drop for Bridge {
     }
 }
 
+/// Maximum number of capture-start attempts before giving up.
+const START_ATTEMPTS: usize = 5;
+
+/// Delay between capture-start attempts after a transient device failure.
+const START_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Lower-case keywords in an [`AudioError::Stream`] message that signal a transient
+/// device-availability failure worth retrying.
+const TRANSIENT_KEYWORDS: [&str; 5] = [
+    "not available",
+    "disconnected",
+    "temporarily busy",
+    "busy",
+    "no usable input configuration",
+];
+
+/// Returns `true` when `message` describes a transient device-availability failure.
+fn is_transient_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    TRANSIENT_KEYWORDS
+        .iter()
+        .any(|needle| lower.contains(*needle))
+}
+
+/// Returns `true` for transient audio errors that may succeed when retried shortly.
+fn is_transient_start_error(error: &AudioError) -> bool {
+    matches!(error, AudioError::Stream(message) if is_transient_message(message))
+}
+
+/// Reports whether a human-readable startup error text is transient.
+///
+/// Used by the app to attach a short recovery hint to transient startup failures.
+pub(crate) fn is_transient_error_text(message: &str) -> bool {
+    is_transient_message(message)
+}
+
+/// Runs `op` up to `attempts` times, sleeping `delay` between attempts only when the error
+/// is a transient device-availability failure.
+///
+/// Non-transient errors return immediately without waiting. When attempts are exhausted the
+/// last error is returned unchanged.
+fn retry_transient<T, F>(mut op: F, attempts: usize, delay: Duration) -> Result<T, AudioError>
+where
+    F: FnMut() -> Result<T, AudioError>,
+{
+    let attempts = attempts.max(1);
+    for _ in 1..attempts {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_start_error(&error) => thread::sleep(delay),
+            Err(error) => return Err(error),
+        }
+    }
+    op()
+}
+
 /// Opens audio capture, builds the engine and starts the background pipeline thread.
 ///
 /// Returns a human-readable error string on failure instead of panicking.
 pub fn spawn(config: TunerConfig, device: Option<String>) -> Result<Bridge, String> {
-    let (handle, sample_rate) = start_capture(device.as_deref()).map_err(|e| e.to_string())?;
+    let (handle, sample_rate) = retry_transient(
+        || start_capture(device.as_deref()),
+        START_ATTEMPTS,
+        START_RETRY_DELAY,
+    )
+    .map_err(|e| e.to_string())?;
     let engine = TunerEngine::new(config, sample_rate).map_err(|e| e.to_string())?;
     let reader = handle.reader();
 
@@ -219,4 +281,90 @@ fn pipeline_loop(
 
     source.slot.close();
     handle.stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const NOT_AVAILABLE_MESSAGE: &str = "no usable input configuration for 'Default Audio Device': The requested audio device is not available. It may have been disconnected.";
+
+    #[test]
+    fn retry_transient_recovers_after_two_transient_failures() {
+        let calls = Cell::new(0);
+        let result = retry_transient(
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err(AudioError::Stream(NOT_AVAILABLE_MESSAGE.to_owned()))
+                } else {
+                    Ok(42u32)
+                }
+            },
+            START_ATTEMPTS,
+            Duration::ZERO,
+        );
+        assert_eq!(result, Ok(42));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn retry_transient_stops_immediately_on_non_transient_error() {
+        let calls = Cell::new(0);
+        let result = retry_transient::<(), _>(
+            || {
+                calls.set(calls.get() + 1);
+                Err(AudioError::DeviceNotFound("alsa_input.example".to_owned()))
+            },
+            START_ATTEMPTS,
+            Duration::ZERO,
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            result,
+            Err(AudioError::DeviceNotFound("alsa_input.example".to_owned()))
+        );
+    }
+
+    #[test]
+    fn retry_transient_returns_last_error_when_attempts_are_exhausted() {
+        let calls = Cell::new(0);
+        let result = retry_transient::<(), _>(
+            || {
+                let attempt = calls.get() + 1;
+                calls.set(attempt);
+                Err(AudioError::Stream(format!(
+                    "input device is temporarily busy (attempt {attempt})"
+                )))
+            },
+            START_ATTEMPTS,
+            Duration::ZERO,
+        );
+        assert_eq!(calls.get(), START_ATTEMPTS);
+        assert_eq!(
+            result,
+            Err(AudioError::Stream(format!(
+                "input device is temporarily busy (attempt {START_ATTEMPTS})"
+            )))
+        );
+    }
+
+    #[test]
+    fn retry_transient_does_not_retry_stream_error_without_known_keyword() {
+        let calls = Cell::new(0);
+        let result = retry_transient::<(), _>(
+            || {
+                calls.set(calls.get() + 1);
+                Err(AudioError::Stream("unsupported sample format".to_owned()))
+            },
+            START_ATTEMPTS,
+            Duration::ZERO,
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            result,
+            Err(AudioError::Stream("unsupported sample format".to_owned()))
+        );
+    }
 }

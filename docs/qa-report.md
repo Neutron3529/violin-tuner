@@ -241,3 +241,53 @@
 - 判断：截图症状是真实偶发的「默认 ALSA/PipeWire 节点瞬时不可用」；当前无法把它归因为确定性代码逻辑错误。可能诱因是 PipeWire 默认源/节点在打开瞬间处于 suspend/未激活或服务器切换中（实测 `pactl list short sources` 显示默认源 `SUSPENDED`，但同时 9 次默认启动仍成功）；稳定复现需要 PipeWire/ALSA 状态干预，未做（不得改动用户 PipeWire 设置）。
 - 新发现 F-1（一般，稳健性/可用性）：`crates/tuner-app/src/app.rs:28-43` 与 `bridge.rs:154-174` 仅在启动时尝试一次 `start_capture`；失败后 `bridge=None`、无订阅、`error` 常驻 UI，无重试入口，用户只能重启进程。若默认节点短暂不可用恰逢启动，程序会一直停在错误界面（符合「UI 不崩并显示清晰错误」，但可用性差）。默认路径也没有回退到已枚举的 `PipeWire Sound Server` / `PulseAudio Sound Server` 或其它可用设备。最小建议（由 lead 派 fixer 决定）：对默认输入做有限次重试（例如 3–5 次、间隔 200–300 ms），失败后尝试回退到枚举中可用的桥接设备/其它设备，或在 UI 提供重试操作；错误文本可加提示「默认输入暂不可用，可重试或换 --device」。
 - 状态：F-1 为新一轮发现，未修复；不阻断前次验收（D-1/D-2/D-3/N-1/N-2 仍关闭；N-3/N-4 仍备注）。截图问题需 lead/fixer 评估是否加启动重试或回退。
+
+### 10.8 F-1 修复复验
+
+- 复验日期：2026-12-24；fixer2 已实现 F-1 的启动瞬态重试与 UI 提示。
+- 前提：`target/release/recorder-tuner` mtime 18:05:19，晚于 `crates/tuner-app/src/bridge.rs`（17:53:46）与 `crates/tuner-app/src/app.rs`（18:04:23），实测 release 产物包含最新修复。所有命令在 `/me/recorder` 下执行；仅追加本节，未改原文、源码或其他文件，未 commit。
+
+### 10.8.1 测试与静态检查
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo test --workspace` | 0 | tuner-app `22 passed; 0 failed; 0 ignored`；tuner-core `59 passed; 0 failed; 1 ignored`；doc-tests 0（合计 81 passed / 1 ignored） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 无 warning |
+| `cargo fmt --all -- --check` | 0 | 无输出 |
+
+### 10.8.2 运行复验
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `timeout 5s ./target/release/recorder-tuner --device default` | 124 | stdout/stderr 空；运行 2s 时 `/proc/<pid>` 线程含 `tuner-audio`、`tuner-pipeline`、`cpal_alsa_in`、`alsa-pipewire`；无音频初始化错误 |
+| `timeout 5s ./target/release/recorder-tuner --device alsa_input.pci-0000_05_00.6.analog-stereo` | 124（GUI 仍开窗，预期） | stderr 很快出现 `error: audio initialization failed: input device not found: alsa_input.pci-0000_05_00.6.analog-stereo (available input devices: ... Default Audio Device)`；以 20ms 间隔轮询 stderr，从进程启动到首个错误行出现实测约 24ms（非瞬态无需等待重试，未发生 4×250ms 等待）；运行 2s 时无 `tuner-audio`/`tuner-pipeline` 线程（采集未启动） |
+| `pgrep -x recorder-tuner`（两项运行结束后） | — | 无残留（none） |
+
+### 10.8.3 代码核对（未改源码）
+
+- `crates/tuner-app/src/bridge.rs:153`：`START_ATTEMPTS = 5`；`:156`：`START_RETRY_DELAY = 250ms`；`:160-165`：`TRANSIENT_KEYWORDS = ["not available", "disconnected", "temporarily busy", "busy", "no usable input configuration"]`（英文小写匹配）。
+- `bridge.rs:169-175` `is_transient_message()` 用 `to_ascii_lowercase()` 后按关键字 `contains`；`:177-179` `is_transient_start_error()` 仅匹配 `AudioError::Stream(_)` 且消息含关键字；`DeviceNotFound` 等非 Stream 立即返回。
+- `bridge.rs:193-205` `retry_transient()`：`attempts.max(1)`；`for _ in 1..attempts` 内调用 `op()`，`Ok` 返回，瞬态 `Err` 则 `thread::sleep(delay)`，非瞬态 `Err` 立即返回；循环后最后一次 `op()` 返回第 `attempts` 次结果，耗尽时返回最后一次错误原文。按 `attempts = 5` 计：最多 5 次调用 + 4 次间隔 sleep = 最多额外等待约 1s。
+- `bridge.rs:211-218` `spawn()`：仅用 `retry_transient(|| start_capture(device.as_deref()), START_ATTEMPTS, START_RETRY_DELAY)` 重试同一设备请求；**无自动设备回退**（不会切换到 PipeWire/PulseAudio 桥接设备或硬件设备）。
+- `crates/tuner-app/src/app.rs:37-41`：stderr 仍打印原错误；UI 的 `display_error` 在 `bridge::is_transient_error_text(&message)` 为真时追加提示 `(device unavailable; retry by restarting or choose another --device from --list-devices)`；`--device alsa_input...` 的 `DeviceNotFound` 非瞬态，实测 stderr 无该提示（符合「仅瞬态追加提示」）。
+- 新增 4 个纯函数测试（`bridge.rs:294`、`:313`、`:331`、`:354`）：两次瞬态失败后第 3 次恢复成功；非瞬态立即停止只调用 1 次；耗尽 5 次时返回最后一次（第 5 次）错误；不含已知关键字的 Stream 错误不重试。app 测试数 18 → 22 实测一致。
+- 未制造真实瞬态失败（不得改动用户 PipeWire 设置）；瞬态重试路径由上述 4 个纯函数测试与代码走读覆盖；运行实测覆盖非瞬态立即返回与正常路径。
+
+### 10.8.4 F-1 关闭情况与残留限制
+
+| 编号 | 状态 | 依据 |
+|---|---|---|
+| F-1 启动瞬态失败无重试 | 已关闭 | `bridge.rs:193-218` 对瞬态 Stream 错误重试 5 次 × 250ms，写出最后错误；`app.rs:38-41` 瞬态错误追加提示；实测非瞬态 24ms 立即报错；22 个 app 测试全绿 |
+| N-3 设备列表含插件/重复条目 | 仍为备注 | 未变（见 10.5） |
+| N-4 未取得 UI 像素截图 | 仍为备注 | 未变（见 10.5） |
+
+F-1 修复后的残留限制（均已核实，不阻断验收；建议后续按需改进）：
+- UI 内没有「重试」按钮，也没有自动重新初始化入口；瞬态重试用尽后仍需重启程序，或用 `--device` 换设备（提示文本已说明）。
+- 瞬态判定是英文错误关键字启发式（仅 `AudioError::Stream` 内包含上述 5 个关键字之一才重试）；错误文本若改写/本地化或改为其它变体则不会重试。
+- 最多额外等待约 1s（5 次尝试、4 次 250ms 间隔）；后续第 5 次失败即返回最后错误，不会无限等待。
+- 长期不可用（或重试用尽）仍需重启或换 `--device`；没有自动设备回退（本次按需求未加）。
+- 仅在 `start_capture` 启动阶段重试；运行中的流错误不走该重试（不在 F-1 范围）。
+
+### 10.8.5 复验结论
+
+复验通过：`cargo test --workspace` 为 tuner-app 22 passed、tuner-core 59 passed / 1 ignored，clippy、fmt exit 0；`--device default` 退出 124、无 stderr、音频线程齐全；`--device alsa_input...` 约 24ms 即报 not found（非瞬态立即返回，符合要求）；两项运行后无残留进程。代码确认仅瞬态重试、最多 5 次、间隔 250ms、返回最后错误、无自动设备回退，UI 瞬态提示已加。F-1 关闭，残留限制如上；N-3、N-4 仍为备注。无严重缺陷，验收通过。

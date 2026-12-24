@@ -388,6 +388,7 @@ struct App {
 ### 7.4 bridge 与 app 的健壮性
 
 - bridge 线程：`start_capture(None or specified device)` -> 得到 sample_rate 与 CaptureHandle（`handle.reader()` 得到 CaptureReader）；`TunerEngine::new(config, sr)` 返回 `Result`；循环 `reader.drain_into(&mut buf)` 非阻塞取样本（空则短暂 sleep），调用 `push_samples`，每次得到 DisplayState 就发送；`handle.take_error()` 转发错误；`reader.is_disconnected()` 则退出。`CaptureHandle` 留在 bridge 持有/Drop 时自动 stop+join。channel 可用 std::sync::mpsc 或 crossbeam-channel（GUI 采用 latest-wins，不积压）。
+- 启动稳健性：仅当 `start_capture` 返回 `AudioError::Stream` 且错误文案含瞬态设备关键字（`not available` / `disconnected` / `temporarily busy` / `busy` / `no usable input configuration`）时，按 5 次尝试、间隔 250ms 重试（最多额外等待约 1s）；`DeviceNotFound` / `NoInputDevice` / `UnsupportedConfig` 等非瞬态错误立即返回；重试用尽返回最后一次错误。不做自动设备回退（避免选到虚拟/静音捕获设备）。瞬态失败时 UI 错误文案追加“retry by restarting or choose another --device from --list-devices”提示，stderr 文案保持原样（见 bridge.rs `retry_transient`）。
 - 订阅流不阻塞；若 channel 关闭（capture 线程退出）→ 流结束，UI 显示错误/离线。
 - 命令行参数：
   - `--reference <Hz>`（默认 440；alias `-r`）；`--decay <dB/s>`（默认 10；alias `-d`）；`--device <name>`（默认系统默认输入）；`--fft-size <N>`（默认 16384）；`--hop-size <H>`（默认 4096）；`--min-freq`（默认 60）；`--max-freq`（默认 4200）；`--silence-db`（默认 -90）；`--list-devices`（打印可用输入设备后退出 0）；`--version`；`--help`。

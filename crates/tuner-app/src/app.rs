@@ -35,9 +35,16 @@ impl App {
             },
             Err(message) => {
                 eprintln!("error: audio initialization failed: {message}");
+                let display_error = if bridge::is_transient_error_text(&message) {
+                    format!(
+                        "Audio initialization failed: {message} (device unavailable; retry by restarting or choose another --device from --list-devices)"
+                    )
+                } else {
+                    format!("Audio initialization failed: {message}")
+                };
                 Self {
                     display: None,
-                    error: Some(format!("Audio initialization failed: {message}")),
+                    error: Some(display_error),
                     config,
                     bridge: None,
                 }
