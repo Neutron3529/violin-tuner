@@ -364,3 +364,67 @@ F-1 修复后的残留限制（均已核实，不阻断验收；建议后续按�
   - `set_a4_hz` 在新基准门槛下，DisplayState 的 pitch 有最多一 hop 混合过渡期（§7.6 明示），控制行立即显示新值，属预期。
   - 设备列表尚含 `sample_rate_hint=None` 的 ALSA 插件设备（未过滤）；lead 已派 fixer3 实现过滤，本次不判定为缺陷，另做过滤复验（见后续补充）。
 - 验收结论：增量需求复验通过（tests 108 passed / 1 ignored、clippy/fmt/build 0、x11 隔离维持、GUI 124 无程序错误/无残留）；两新需求与契约一致。无新增严重缺陷；未覆盖项仅为真实指针自动化（以单元测试+走读替代）。
+
+### 11.5 过滤需求复验
+
+- 复验日期：2026-12-24；HEAD `d43b599 feat(audio): 设备列表过滤无采样率条目并保留 default`（前一笔 `9bee702` 包含本报告 §11 与笔误订正）；复验开始时工作区干净。本节仅追加，未改原文、源码或其他文件，未 commit。
+- 需求：`input_devices()` 除 default 外只保留 `sample_rate_hint.is_some()` 的设备，默认设备即使 `hint=None` 也保留且保持唯一 default；公开签名与显式 `--device` 解析不变。DESIGN `:320`、`:439`、`:460` 与 README `:64-82`、`:88` 已同步。
+
+#### 11.5.1 测试、静态、构建与 x11 隔离
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo test --workspace` | 0 | tuner-app `46 passed; 0 failed; 0 ignored`；tuner-core `66 passed; 0 failed; 1 ignored`（较前次 62 增 4 个过滤单测）；doc-tests 0（合计 112 passed / 1 ignored） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 无 warning |
+| `cargo fmt --all -- --check` | 0 | 无输出 |
+| `cargo build --release --workspace` | 0 | `Finished release profile ... in 0.11s`；release mtime 22:21:01 晚于 `audio.rs` 22:18:00，产物含最新源码 |
+| `cargo tree -p tuner-app -i x11` | 101 | `error: package ID specification 'x11' did not match any packages` |
+| `cargo tree -p tuner-app -i x11-dl` | 101 | 无匹配 |
+| `cargo tree -p tuner-app -i xkbcommon-x11` | 101 | 无匹配（提示相似名 `xkbcommon-dl`） |
+| `cargo tree -p tuner-app -e features` 中 `grep -in x11` | grep 1 | 无匹配 |
+
+#### 11.5.2 `--list-devices`
+
+- `./target/release/recorder-tuner --list-devices`：退出码 0。
+- 输出刚好 9 条设备（`grep -c '^  '` = 9）：
+  - `Discard all samples (playback) or generate zero samples (capture)  48000 Hz`
+  - `JACK Audio Connection Kit  48000 Hz`
+  - `PipeWire Sound Server  48000 Hz`
+  - `PulseAudio Sound Server  48000 Hz`
+  - `HD-Audio Generic, ALC274 Analog  48000 Hz`（共 4 条相同条目，未去重）
+  - `Default Audio Device (default)  48000 Hz`
+- 计数：`grep -c 'sample rate unknown'` = 0（无任何非 default 的未知采样率行）；`grep -c '(default)'` = 1，唯一 default 行为 `  Default Audio Device (default)  48000 Hz`（48000 Hz 提示）。
+- stderr 80 B，仅 `ALSA lib pcm_oss.c:404:(_snd_pcm_oss_open) [error.] Cannot open device /dev/dsp`（README `:82` 已说明的 ALSA 噪声）。
+
+#### 11.5.3 GUI 冒烟
+
+| 命令 | 退出码 | stdout/stderr | 摘要 |
+|---|---|---|---|
+| `timeout 5s ./target/release/recorder-tuner --device default` | 124 | stdout 0 B；stderr 80 B | stderr 仅 `/dev/dsp` 噪声；无 panic、无程序错误；运行 2s 时 `/proc/<pid>` 线程含 `tuner-audio`、`tuner-pipeline`、`cpal_alsa_in`、`alsa-pipewire` 及 PipeWire memfd；结束后等待 1s 再 `pgrep -x recorder-tuner` 输出 none（无残留） |
+| `timeout 5s ./target/release/recorder-tuner --device "Default Audio Device"`（补充确认默认名路径） | 124 | stdout 0 B；stderr 161 B | stderr 为 `/dev/dsp` 噪声 + `ALSA lib pcm_dsnoop.c:572:(snd_pcm_dsnoop_open) [error.pcm] unable to open slave`（ALSA 库噪声）；无线程缺失（`tuner-audio`/`tuner-pipeline`/`cpal_alsa_in`/`alsa-pipewire` 均在）、无 `audio initialization failed`；无残留（同一 1s 后检查 none） |
+
+#### 11.5.4 代码核对（未改源码）
+
+- `crates/tuner-core/src/audio.rs:183-218` `merge_default_device` 语义未变：清空既有 default 标记后按名称/ID 匹配原条目标 `is_default=true`，找不到则追加一条，保证最多一个 default；默认 `sample_rate_hint=None` 也作为 default 记录保留。
+- `audio.rs:220-225` `retain_listable_devices(records: Vec<DeviceRecord>) -> Vec<DeviceRecord>`：`.filter(|record| record.is_default || record.sample_rate_hint.is_some())` 后 collect；`into_iter` 消费原列表，保持相对顺序。default 记录因 `is_default=true` 无条件保留（即使 hint=None）；非 default 只有 hint 有值才保留。
+- `audio.rs:233-247` `input_devices()` 在 merge 之后调用过滤：`retain_listable_devices(merge_default_device(enumerated, default))`，随后转 `DeviceInfo`。返回签名/`DeviceInfo` 字段不变（公开契约不变）。
+- `resolve_input_device`（`audio.rs:349` 起）未依赖过滤后的列表：`--device default`/`Default Audio Device` 仍走 host 默认设备；显式名字仍按精确/包含从原始 `host.input_devices()` 枚举匹配，找不到返回 `DeviceNotFound`（附原始可用设备名）；行为不变。`default_input_device_name()` 未改。
+- 新增 4 个过滤单测（覆盖需求列出的场景）：
+  - `audio.rs:905` `retain_listable_keeps_default_without_sample_rate_hint`：default hint=None + 两个有 hint 的非 default 全保留，default 标记在首位；
+  - `:929` `retain_listable_drops_non_default_unknown_and_keeps_known_in_order`：丢弃 hint=None 非 default，保留先出现的已知 hint 条目，顺序不变，default 仍唯一；
+  - `:953` `retain_listable_after_merge_filters_unknown_non_defaults`：先 merge 再过滤，剔除未知非 default，merge 后 default 唯一且 hint=None 也被保留；
+  - `:997` `retain_listable_after_merge_keeps_marked_default_without_hint`：命中枚举条目被标 default（hint=None）后保留在顺序原位置。
+  - 既有枚举断言 `audio.rs:769-779`（`input_devices_enumerate_without_panic`）新增两条：每个设备满足 `is_default || sample_rate_hint.is_some()`，且 default 数量 `<= 1`；core 测试 62→66 与实测一致。
+- App 仍使用过滤后列表：`crates/tuner-app/src/app.rs:4`、`:122` 调用 `input_devices()`；`resolve_initial_device`/轮转/`device_count` 与 `TunerView` 字段用同一列表（实测 `--list-devices` 9 条 → `device_count=9`，default 条目为唯一 `is_default`）。`crates/tuner-app/src/main.rs:73` 的 `--list-devices` 也走 `input_devices()`。
+- 文档一致：DESIGN `:320`/`:439`/`:460` 说明 merge 后过滤、保留 default（即使 hint=None）、非默认未知剔除且顺序不变、列表仍可能含可查询采样率的插件/重复条目；README `:64-82`、`:88` 同步过滤说明与噪声说明。
+
+#### 11.5.5 保留备注 / 边界（不阻断验收）
+
+- 过滤后仍保留可查询采样率的 ALSA 插件/虚拟设备（`Discard all samples ...`、`JACK Audio Connection Kit`、`PipeWire Sound Server`、`PulseAudio Sound Server`）以及重复的 `HD-Audio Generic, ALC274 Analog` ×4，未去重；符合本次需求（仅按采样率提示过滤）与文档说明（README `:80`），N-3 备注相应更新为“部分插件已滤除，仍保留可查询提示的插件/虚拟与重复条目”。
+- 边界备注：在没有系统默认设备（default=None）且所有非 default 的 `sample_rate_hint=None` 时，`input_devices()` 返回空列表（UI `device_count=0` → 箭头禁用、`Device -/0`、label `Default Input`）；而 `resolve_input_device(None)`/`start_capture(None)` 仍会尝试 host 默认或原始枚举首设备，可能出现“列表为空但采集从某设备起”的显示/路由不一致。当前环境有 default（实测 9 条含 default），此边界本次未实测，仅代码走读确认；属已知边界备注，不视为本次缺陷。
+- N-4 未变：未取得 UI 像素截图、无真实点击自动化；UI 命中/编辑行为见 §11.3 单测 + 走读。
+- 其他回归检查：显式 `--device unknown` 仍报 `DeviceNotFound`（行为不变）；默认路径 `--device default` 与 `--device "Default Audio Device"` 实测均 124、无程序错误、音频线程与 PipeWire fd 齐全；x11 树/feature 无匹配。
+
+#### 11.5.6 复验结论
+
+过滤需求已实现并验证通过：`--list-devices` 恰好 9 条、无 `sample rate unknown` 非 default 行、`(default)` 恰好 1 条且为 `Default Audio Device` 48000 Hz；tests 112 passed / 1 ignored、clippy/fmt/build 0、x11 隔离维持；默认设备路径不回归；过滤代码与 4 个新增单测符合需求，公开签名与显式设备解析不变。残留仅为上述可查询插件/重复条目与无 default 空列表边界备注，以及 N-4（无 UI 像素自动化）；无新增缺陷，验收通过。
