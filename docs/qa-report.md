@@ -218,3 +218,26 @@
 ### 10.6 复验结论
 
 复验全部通过：测试 77 passed / 1 ignored（app 18 + core 59）、clippy/fmt exit 0；默认设备识别唯一且 `--device default` 可运行；负值参数给出清晰范围校验错误（exit 2）；设备失败错误已打印 stderr；`docs/research.md` 与 README 示例已补齐；无残留进程。D-1/D-2/D-3/N-1/N-2 均已关闭；仅 N-3、N-4 保持备注（不阻断验收）。无严重缺陷，验收通过。
+
+### 10.7 截图偶发报错排查（addendum 补充）
+
+- 收到的界面截图文本：
+  `Audio initialization failed: audio stream error: no usable input configuration for 'Default Audio Device': The requested audio device is not available. It may have been disconnected.`
+  随后仍是 `Waiting for sound...` 与底部 `recorder - tuner`。
+- 对应代码：`crates/tuner-core/src/audio.rs:441` `choose_input_config()`；失败分支在 `audio.rs:490` 包装成 `AudioError::Stream("no usable input configuration for '{}': {e}")`；设备名来自 cpal ALSA 默认设备描述 `Default Audio Device`。错误串 `The requested audio device is not available. It may have been disconnected.` 是 cpal `ErrorKind::DeviceNotAvailable` 的 Display（`cpal-0.18.2/src/error.rs:104`），由 ALSA 打开默认 PCM 失败映射而来。
+- 环境链路读取：`~/.asoundrc` 将 ALSA `default` 指向 `type pipewire`（`playback_node "-1"` / `capture_node "-1"`）；`/usr/share/alsa/alsa.conf.d/99-pipewire-default.conf` 也定义 PipeWire 默认 PCM；`pactl` 显示 Server `PipeWire 1.6.12`、默认源 `alsa_input.pci-0000_05_00.6.analog-stereo`。默认输入路径因此依赖 PipeWire ALSA 插件的默认节点（`capture_node -1`），节点/服务器瞬时不可用时会产生截图这条 `DeviceNotAvailable`。
+- 当次实测（17:15，release 二进制 mtime 16:04）：
+
+| 命令/场景 | 退出码 | 音频线程 | stderr |
+|---|---|---|---|
+| `timeout 5s ./target/release/recorder-tuner`（不带 `--device`） | 124 | `tuner-audio`、`tuner-pipeline`、`cpal_alsa_in` 均在 | 空 |
+| `timeout 5s ./target/release/recorder-tuner --device default` | 124 | 3 个均在 | 空 |
+| `timeout 5s ./target/release/recorder-tuner --device "Default Audio Device"` | 124 | 3 个均在 | 空 |
+| 默认路径循环 6 次（每次 3s / 1.5s 采样） | 6/6 均 124 | 6/6 均 3 个在 | 6/6 空（ok=6 fail=0） |
+| `timeout 5s ./target/release/recorder-tuner --device "HD-Audio Generic, ALC274 Analog"` | 124（窗口存活） | 无 | `ALSA lib pcm_dsnoop.c:572 ... unable to open slave`；`error: audio initialization failed: audio stream error: no usable input configuration for 'HD-Audio Generic, ALC274 Analog': The requested device is temporarily busy. Another application or stream may be using it.` |
+
+  合计默认路径启动共 9 次（不带 `--device` 1 次 + `--device default` 7 次 + `--device "Default Audio Device"` 1 次）全部成功。截图中的 `Default Audio Device` + `DeviceNotAvailable` 在当前环境未能稳定复现。`--device "HD-Audio..."` 同批失败是另一个 `DeviceBusy` 错误（PipeWire 占用硬件 PCM 期间直接选硬件描述名会失败）；此前 `--device alsa_input.pci-0000_05_00.6.analog-stereo` 为设备未找到（见 10.3）。所有采样进程均退出无残留，未做任何 PipeWire 设置变更。
+
+- 判断：截图症状是真实偶发的「默认 ALSA/PipeWire 节点瞬时不可用」；当前无法把它归因为确定性代码逻辑错误。可能诱因是 PipeWire 默认源/节点在打开瞬间处于 suspend/未激活或服务器切换中（实测 `pactl list short sources` 显示默认源 `SUSPENDED`，但同时 9 次默认启动仍成功）；稳定复现需要 PipeWire/ALSA 状态干预，未做（不得改动用户 PipeWire 设置）。
+- 新发现 F-1（一般，稳健性/可用性）：`crates/tuner-app/src/app.rs:28-43` 与 `bridge.rs:154-174` 仅在启动时尝试一次 `start_capture`；失败后 `bridge=None`、无订阅、`error` 常驻 UI，无重试入口，用户只能重启进程。若默认节点短暂不可用恰逢启动，程序会一直停在错误界面（符合「UI 不崩并显示清晰错误」，但可用性差）。默认路径也没有回退到已枚举的 `PipeWire Sound Server` / `PulseAudio Sound Server` 或其它可用设备。最小建议（由 lead 派 fixer 决定）：对默认输入做有限次重试（例如 3–5 次、间隔 200–300 ms），失败后尝试回退到枚举中可用的桥接设备/其它设备，或在 UI 提供重试操作；错误文本可加提示「默认输入暂不可用，可重试或换 --device」。
+- 状态：F-1 为新一轮发现，未修复；不阻断前次验收（D-1/D-2/D-3/N-1/N-2 仍关闭；N-3/N-4 仍备注）。截图问题需 lead/fixer 评估是否加启动重试或回退。
