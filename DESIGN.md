@@ -80,7 +80,7 @@
     └── research.md             # 依赖/API 调研结果（research agent 产出）
 ```
 
-workspace 根 `Cargo.toml` 使用 `members = ["crates/tuner-core", "crates/tuner-app"]`，统一 `[workspace.package]`（edition = "2024", version = "0.1.0", license）与 `[workspace.dependencies]` 的版本锁定；子 crate 用 `xxx.workspace = true` 继承。
+workspace 根 `Cargo.toml` 使用 `members = ["crates/*"]`（glob，便于 tuner-app 后建），统一 `[workspace.package]`（edition = "2024", version = "0.1.0", license = "MIT"）与 `[workspace.dependencies]` 的版本锁定；子 crate 用 `xxx.workspace = true` 继承。已锁定：`rustfft = "6.4"`、`cpal = "0.18"`、`thiserror = "2"`、`crossbeam-channel = "0.5"`。
 
 ### 3.2 依赖候选（最终版本/feature 由 research agent 查证后锁定，见 docs/research.md）
 
@@ -128,7 +128,7 @@ iced 事件循环线程
 ### 5.2 功率谱与 dBFS
 
 - 对加窗样本做实数 FFT（长度 N），只取 `k = 0..=N/2`（单边谱）。
-- `X[k] = Σ x[i]·w[i]·e^{-2πi ki/N}`；功率 `P[k] = |X[k]|² / (S₁/2)²`，其中 `S₁ = Σ w[i]`（Hann 的相干增益 `S₁ ≈ N/2`）。
+- `X[k] = Σ x[i]·w[i]·e^{-2πi ki/N}`；功率 `P[k] = |X[k]|² / (S₁/2)²`，其中 `S₁ = Σ w[i]`（Hann 窗的相干增益；分母取 `N-1` 的 Hann 时 `S₁ = (N-1)/2`；实现已按真实 `S₁` 归一化）。
   - 这样 `P[k]` 的量纲是「如果把该 bin 当作纯正弦，振幅平方」；振幅 `a[k] = |X[k]| / (S₁/2)`，满刻度正弦（振幅 1.0）→ `P≈1.0` → 0 dBFS。
 - 频率 `f[k] = k · fs / N`。仅搜索 `min_freq_hz ≤ f[k] ≤ max_freq_hz` 的 bin（默认 60 Hz … 4200 Hz），且 `k ≥ 2`。
 - 峰值 bin `k*` = 该范围内 `P[k]` 最大的 bin。
@@ -179,6 +179,7 @@ struct HeldPeak { freq_hz: f64, power: f64 } // power 为线性功率（振幅²
 1. 衰减系数 `k = 10^(-decay_db_per_sec · dt / 10)`（能量按 dB 线性衰减：每 `t` 秒能量乘 `10^(-r·t/10)`）。
 2. `decayed_power = held.power · k`（若 `held` 为 `None`，则无衰减项）。
 3. `current_power = current.power`（线性功率，已由 dBFS 定义换算：`power = P_peak` 或同一套「振幅²」量纲；**必须与 held.power 同一量纲**，约定统一用 `P_peak`）。
+   若当前帧存在但 `current_power < floor_power`，视同无有效当前峰（`current = None`），不刷新、不报告 `accepted_current = true`（消除 `accepted_current=true` 却无 held 频率的不自洽；正常配置下与原文等价）。
 4. 比较 `decayed_power` 与 `current_power`：严格 `current_power > decayed_power` 才刷新（相等视为保持旧峰；保持当前频率优先? 约定：相等时保持旧频率，除非 `held` 为 `None`）。
    - 刷新：`held = current (freq, power)`；
    - 保持：`held = (旧 freq, decayed_power)`。
@@ -225,7 +226,7 @@ pub struct DisplayState {
   ```rust
   pub struct TunerEngine { /* config, sample_rate, analyzer, hold, meter... */ }
   impl TunerEngine {
-      pub fn new(config: TunerConfig, sample_rate: u32) -> Self;
+      pub fn new(config: TunerConfig, sample_rate: u32) -> Result<Self, ConfigError>;
       pub fn push_samples(&mut self, mono: &[f32]) -> Vec<DisplayState>; // 每满 hop 产出一个
       // 也接受单声道块；内部分窗、加窗、FFT、hold、pitch
   }
@@ -293,18 +294,27 @@ pub struct DisplayState {
   }
   ```
 
-- `audio.rs`
+- `audio.rs`（已实现并测试，签名以实现为准）
   ```rust
-  #[derive(Debug, thiserror::Error 或自定义)]
-  pub enum AudioError { NoInputDevice, DeviceNotFound(String), Stream(String), ... }
-  pub fn input_devices() -> Result<Vec<DeviceInfo>, AudioError>; // DeviceInfo { name: String, is_default: bool, sample_rate_hint: Option<u32> }
+  pub const CAPTURE_QUEUE_CAPACITY: usize = 8_192;
+  #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+  pub enum AudioError { NoInputDevice(String), DeviceNotFound(String), Stream(String), UnsupportedConfig(String), Thread(String) }
+  pub fn input_devices() -> Result<Vec<DeviceInfo>, AudioError>; // DeviceInfo { name, is_default, sample_rate_hint: Option<u32> }
   pub fn default_input_device_name() -> Result<Option<String>, AudioError>;
-  pub struct CaptureHandle { /* stop + Drop 优雅关闭 */ }
   pub fn start_capture(device_name: Option<&str>) -> Result<(CaptureHandle, u32 /*sample_rate*/), AudioError>;
-  // start_capture 内部：打开设备默认 mono/stereo F32 配置（失败则尝试最接近的可用配置），回调中下混成 mono f32 推入 SPSC
-  // CaptureHandle 提供 take_receiver() -> Receiver 类型（rtrb Consumer）或通过回调闭包。
+  impl CaptureHandle {
+      pub fn sample_rate(&self) -> u32;
+      pub fn reader(&self) -> CaptureReader;      // Clone + Send + Sync
+      pub fn dropped_samples(&self) -> u64;
+      pub fn take_error(&self) -> Option<AudioError>;
+      pub fn stop(&mut self);                     // 幂等；Drop 自动 stop + join
+  }
+  impl CaptureReader {
+      pub fn drain_into(&mut self, out: &mut Vec<f32>) -> usize; // 非阻塞，追加全部可用 mono f32，返回追加数
+      pub fn is_disconnected(&self) -> bool;
+  }
   ```
-  设计抉择：**音频回调不直接持有 pipeline**，而是推入 SPSC；`CaptureHandle` 暴露 consumer 给 `bridge.rs` 的 pipeline 线程。由 audio agent 实现并测试枚举+打开默认设备（在无声卡环境下打开可能失败，应给清晰错误提示和测试回退）。
+  设计抉择：**音频回调不直接持有 pipeline**，而是 crossbeam-channel 有界队列 `try_send`（满则丢弃并计数，回调无分配/打印/阻塞）；`CaptureHandle::reader()` 交给 `bridge.rs` 的 pipeline 线程；`CaptureHandle` 留在 bridge 持有，Drop 停止并 join worker（worker 线程持有 !Send 的 cpal::Stream）。设备匹配：先判忽略大小写的 `default` / 默认设备名 → 系统默认输入设备（cpal ALSA 的默认设备描述名为 `Default Audio Device`，通常不在枚举结果中）；否则精确名优先、其次大小写不敏感的包含匹配；找不到返回 `DeviceNotFound`（附可用设备名）。`input_devices()` 会把默认设备并入列表（同 id 条目原地标 `is_default=true`，否则追加一条），保证列表有且仅有一个 `(default)`。打开失败返回清晰错误，且在 GUI 启动失败时同时打印到 stderr。
 
 - `pipeline.rs`
   ```rust
@@ -368,20 +378,37 @@ struct App {
   - 信息行 y≈315：左 `440.3 Hz`、右 `-18.3 dB`。
 - 底部状态行（内面板底部 y≈470）：小字 12px 颜色 #5E6B79：
   - 正常情况下：`A4=440 Hz · hold -21.4 dB · 10 dB/s`（显示保持能量与配置）；当 `accepted_current=true` 时，可加小圆点/文字 `LIVE` 颜色 #6FC7FF 或状态颜色。
-  - 无信号时：顶部大数字熄灭（全部段暗），刻度游标居中或隐藏，音名 `--`，Hz `---.- Hz`，dB `--.- dB`；状态行 `等待声音…`；若音频错误则显示红字错误详情。
+  - 无信号时：顶部大数字熄灭（全部段暗），刻度游标居中或隐藏，音名 `--`，Hz `---.- Hz`，dB `--.- dB`；状态行 `waiting for sound...`；若音频错误则显示红字错误详情。
   - 保持生效（`held_freq_hz != current_freq_hz` 近似）时可显示 `HOLD` 标记（小字/颜色 #FFB454），提升可解释性。
 - 整体可选：外壳底部中央刻字 `RECORD-01` 或 `TUNER`（灰色 12px）。别用参考商品的型号避免混淆；写 `recorder · tuner` 也行。
 
+- **所有 canvas 文本只用英文/ASCII**（iced 默认 Fira Sans 不含中文字形，避免豆腐块）；仅命令行帮助/错误说明可中文。
 - 画布只用稳定的 iced 0.14 canvas API：`Frame::fill_rectangle`? research 确认 0.14 实际 API（`canvas::Frame` 方法、`Path`, `Text`, `PlainText` 等）。widget agent 先读 cargo doc / docs.rs 确认。
 
 ### 7.4 bridge 与 app 的健壮性
 
-- bridge 线程：`start_capture(None or specified device)` -> 得到 sample_rate 与 receiver；创建 `TunerEngine`；循环：pop 样本批量（可累计 hop），调用 `push_samples`，每次得到 DisplayState 就发送（channel 有界容量 8，满了丢旧/等？用 try_send，满了丢最旧再发，或 GUI 用 latest-wins）。优雅退出：GUI 结束进程时线程随进程终止即可（CaptureHandle Drop 停止流）。不需要处理 SIGINT 特殊。
+- bridge 线程：`start_capture(None or specified device)` -> 得到 sample_rate 与 CaptureHandle（`handle.reader()` 得到 CaptureReader）；`TunerEngine::new(config, sr)` 返回 `Result`；循环 `reader.drain_into(&mut buf)` 非阻塞取样本（空则短暂 sleep），调用 `push_samples`，每次得到 DisplayState 就发送；`handle.take_error()` 转发错误；`reader.is_disconnected()` 则退出。`CaptureHandle` 留在 bridge 持有/Drop 时自动 stop+join。channel 可用 std::sync::mpsc 或 crossbeam-channel（GUI 采用 latest-wins，不积压）。
 - 订阅流不阻塞；若 channel 关闭（capture 线程退出）→ 流结束，UI 显示错误/离线。
 - 命令行参数：
   - `--reference <Hz>`（默认 440；alias `-r`）；`--decay <dB/s>`（默认 10；alias `-d`）；`--device <name>`（默认系统默认输入）；`--fft-size <N>`（默认 16384）；`--hop-size <H>`（默认 4096）；`--min-freq`（默认 60）；`--max-freq`（默认 4200）；`--silence-db`（默认 -90）；`--list-devices`（打印可用输入设备后退出 0）；`--version`；`--help`。
   - clap derive；`--list-devices` 时不用初始化 GUI。
 - 错误提示中文或英文？UI 文字英文挺好（A4 / Hz / dB 通用），错误文本中文可以。README 中文。
+
+### 7.5 tuner-app 共享模块契约（多 agent 并行写入时必须一致）
+
+- `theme.rs`（ui-app 所有）：
+  - `pub fn hex(rgb: u32) -> iced::Color`（`0xRRGGBB` → `Color::from_rgb(r/255, g/255, b/255)`）；
+  - u32 颜色常量：`COL_BG=0x0B0D0F, COL_SHELL=0x15181C, COL_SHELL_STROKE=0x2A3037, COL_PANEL=0x050607, COL_PANEL_STROKE=0x1E242B, COL_LED_ON=0xDFF1FF, COL_LED_OFF=0x1B2026, COL_TEXT=0xE8F1F8, COL_TEXT_DIM=0x5E6B79, COL_NOTE=0x6FC7FF, COL_OK=0xC9FFD2, COL_WARN=0xFFD9A6, COL_ERROR=0xFF5B4D, COL_HOLD=0xFFB454, COL_METER_GREEN=0x6EE86E, COL_METER_YELLOW=0xFFE066, COL_METER_ORANGE=0xFF9E4A, COL_METER_RED=0xFF5B4D, COL_CURSOR=0xEAF6FF`；
+  - `WIN_W: f32 = 420.0`, `WIN_H: f32 = 560.0`。
+- `fmt.rs`（ui-app 所有）：`format_cents(f64)->String`（非有限→"0"；round 后钳 [-50,50]；0→"0"；正→"+7"；负→"-12"）、`format_hz(f64)->String`（"440.0 Hz"）、`format_db(f64)->String`（"-18.3 dB"）。
+- `app.rs`（ui-app 所有）：`#[derive(Debug, Clone)] pub enum Message { Sample(DisplayState), Error(String) }`。
+- `widgets/`（ui-widgets 所有）：
+  ```rust
+  #[derive(Debug, Clone)]
+  pub struct TunerView { pub display: Option<tuner_core::DisplayState>, pub error: Option<String>, pub config: tuner_core::TunerConfig }
+  pub fn tuner_canvas(view: TunerView) -> iced::Element<'static, crate::app::Message>;
+  ```
+  `app.rs` 的 `view` 直接 `widgets::tuner_canvas(TunerView { display, error, config })`；widgets 可用 `crate::theme` / `crate::fmt` / `crate::app::Message`。三格七段解析规则：`'+7'`→['+',' ','7']、`'-12'`→['-','1','2']、`'0'`→[' ',' ','0']、`'+44'`→['+','4','4']。
 
 ## 8. 测试与验收（完成定义）
 

@@ -1,0 +1,12 @@
+[package]
+name = "tuner-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Realtime tuner core: audio capture, FFT peak analysis, pitch and peak-hold logic."
+
+[dependencies]
+rustfft.workspace = true
+cpal.workspace = true
+thiserror.workspace = true
+crossbeam-channel.workspace = true

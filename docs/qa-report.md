@@ -1,0 +1,220 @@
+# QA 验收报告 — recorder / 实时调音器
+
+- 日期：2026-12-24
+- 工作目录：`/me/recorder`
+- 环境：Linux；`WAYLAND_DISPLAY=wayland-1`、`XDG_RUNTIME_DIR=/run/user/1000`、`DISPLAY=:0`（存在 Xwayland，但程序不得启用 x11 后端）；合成器 `kwin_wayland`；GPU：NVIDIA + Mesa（`/dev/nvidia0`、`/dev/dri/renderD129`）；PulseAudio/PipeWire 默认输入源 `alsa_input.pci-0000_05_00.6.analog-stereo`；`cargo` nightly 1.103。
+- 范围：独立验证实现是否满足 DESIGN.md 与 AGENTS.md；qa 只写本文件，未改源码 / Cargo.toml / DESIGN.md / README.md，未执行 git commit。
+- 实测说明：本次验证全部由 qa 在当前工作区重新执行，命令与退出码如下。所有命令均在 `/me/recorder` 下运行。
+
+## 1. 构建
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo build --workspace` | 0 | `Finished dev profile ... in 1.59s`；编译 `tuner-app v0.1.0`、`tuner-core v0.1.0` |
+| `cargo build --release --workspace` | 0 | `Finished release profile [optimized] target(s) in 50.15s` |
+
+构建产物：`target/release/recorder-tuner` 存在并可执行。
+
+## 2. 测试
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo test --workspace` | 0 | tuner-app：`18 passed; 0 failed; 0 ignored`；tuner-core：`53 passed; 0 failed; 1 ignored`（`audio::tests::live_capture_smoke`）；doc-tests 0。合计 71 passed / 0 failed / 1 ignored。 |
+| `cargo test -p tuner-core --lib audio::tests::live_capture_smoke -- --ignored --nocapture` | 0 | `1 passed`，耗时 0.17s，真实输入设备打开成功（stderr 有 ALSA `/dev/dsp` 噪声，无 panic）。 |
+
+说明：`cargo test --workspace` 的 stderr 中有系统库噪声 `snd_pcm_jack_open: WARNING ...` 与 `ALSA lib pcm_oss.c:404 ... Cannot open device /dev/dsp`，不影响测试结果。
+
+## 3. 静态检查与文档
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 无 warning；`Finished dev profile ... in 0.36s` |
+| `cargo fmt --all -- --check` | 0 | 无输出（格式一致） |
+| `cargo doc --workspace --no-deps` | 0 | `Documenting tuner-core v0.1.0`，`Generated /me/recorder/target/doc/recorder_tuner/index.html and 1 other file`；stderr 无 warning。 |
+
+备注：本次 `cargo doc` 只重建了 `tuner-core` 文档（`tuner-app` 命中缓存）；日志中未出现 rustdoc warning。
+
+## 4. 依赖树与 x11 后端检查
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo tree -p tuner-app -i x11` | 101 | `error: package ID specification 'x11' did not match any packages`（依赖树无 x11） |
+| `cargo tree -p tuner-app -i x11-dl` | 101 | `error: package ID specification 'x11-dl' did not match any packages` |
+| `cargo tree -p tuner-app -i xkbcommon-x11` | 101 | `error: package ID specification 'xkbcommon-x11' did not match any packages`（提示相似名 `xkbcommon-dl`，非 x11 包） |
+| `cargo tree -p tuner-app -e features` | 0 | 输出 1588 行；`grep -in 'x11'` 无匹配（grep 退出码 1） |
+| `cargo tree -p tuner-app -e features -i iced_winit` | 0 | 仅见 `iced feature "wayland"` → `iced_winit feature "wayland"`；无 x11 feature |
+
+结论：`crates/tuner-app/Cargo.toml` 的 iced 依赖为 `default-features = false`，features 为 `wayland`、`canvas`、`wgpu`、`tiny-skia`、`crisp`、`thread-pool`、`fira-sans`；依赖树中无 `x11` / `x11-dl` / `xkbcommon-x11`，x11 后端未启用。exit 101 仅为 cargo tree 找不到对应包，不是构建/依赖错误。
+
+## 5. CLI 冒烟
+
+依据：`./target/release/recorder-tuner`。
+
+| 命令 | 退出码 | 输出摘要 |
+|---|---|---|
+| `./target/release/recorder-tuner --version` | 0 | `recorder-tuner 0.1.0` |
+| `./target/release/recorder-tuner --help` | 0 | 打印 Usage 与 `-r/--reference`、`-d/--decay`、`--device`、`--fft-size`、`--hop-size`、`--min-freq`、`--max-freq`、`--silence-db`、`--list-devices`、`-h/--help`、`-V/--version` |
+| `./target/release/recorder-tuner --list-devices` | 0 | 打印 `Available audio input devices:` 及设备列表（含 `Discard all samples ...`、`PipeWire Sound Server`、`PulseAudio Sound Server`、`HD-Audio Generic, ALC274 Analog` 等）；stderr 有 ALSA `/dev/dsp` 系统噪声；**没有任何设备带 `(default)` 标记** |
+| `./target/release/recorder-tuner --fft-size 100` | 2 | `error: invalid configuration: fft_size: must be a power of two in [4096, 65536], got 100`；无 panic |
+| `./target/release/recorder-tuner --silence-db -200` | 2 | `error: invalid configuration: silence_dbfs: must be a finite value in [-120, -30], got -200`；无 panic |
+| `./target/release/recorder-tuner --reference 999` | 2 | `error: invalid configuration: a4_hz: must be a finite value in [400, 480], got 999`；无 panic |
+| `./target/release/recorder-tuner --decay -1` | 2 | `error: unexpected argument '-1' found` + Usage；无 panic（非范围校验错误，见缺陷 D-3） |
+
+正常值启动 GUI 均由 `timeout` 控制，见第 6 节。
+
+## 6. Wayland GUI 冒烟
+
+| 命令（在 `/me/recorder`） | 退出码 | 摘要 |
+|---|---|---|
+| `timeout 12s ./target/release/recorder-tuner` | 124 | stdout/stderr 均空；事件循环存活，无 panic、无 Wayland 错误；结束后 `pgrep -x recorder-tuner` 无残留 |
+| `timeout 6s ./target/release/recorder-tuner` | 124 | 同上，对照通过 |
+| `timeout 8s ./target/release/recorder-tuner --reference 442` | 124 | 同上，正常参数启动存活 |
+| `timeout 8s ./target/release/recorder-tuner --device alsa_input.pci-0000_05_00.6.analog-stereo --reference 442` | 124 | 界面存活，但见下方线程检查：**音频采集未打开**（App 仍开窗，红色错误文字显示在 canvas，未打印到 stderr） |
+| `timeout 8s ./target/release/recorder-tuner --device "HD-Audio Generic, ALC274 Analog"` | 124 | 音频线程存在（`tuner-audio`、`tuner-pipeline`、`cpal_alsa_in`），采集成功 |
+
+实际运行证据（进程运行 3s 后检查 `/proc/<pid>`，随后 kill 并确认无残留）：
+
+- 默认设备运行：
+  - 线程：`tuner-audio`、`tuner-pipeline`、`cpal_alsa_in`、`alsa-pipewire`、`module-rt`、`data-loop.0`、`smithay-clipboa`、35 个 `recorder-tuner` 线程；说明 cpal ALSA→PipeWire 输入流与 pipeline 线程已启动。
+  - fd：PipeWire memfd (`pipewire-memfd`)、若干 socket；说明音频输入流在运行。
+  - GPU：映射 `/usr/lib/libvulkan.so.1.4.370`、`libEGL_nvidia.so.620.85.02`、`libEGL_mesa.so.0.0.0`、`libwayland-egl.so.1.26.0`、`libgallium-26.3.2-arch1.2.so`；打开 `/dev/nvidia0`、`/dev/nvidiactl`、`/dev/dri/renderD129`；进程内出现 NVIDIA 驱动线程 `[vkcf] Analysis`、`[vkps] Update`、`[vkrt] Analysis`。
+  - 判断：渲染器为 iced 的 `wgpu` 后端；wgpu 加载了 Vulkan 与 EGL 动态库并使用 NVIDIA 设备（`libvulkan.so.1` + `/dev/nvidia0` + `[vk*]` 线程），Wayland surface 通过 EGL/Wayland 呈现；未观察到回退到纯 CPU tiny-skia 的证据（但运行时无日志，无法打印 wgpu adapter/backend 名称）。
+- `WAYLAND_DEBUG=client ./target/release/recorder-tuner --reference 442`：日志 3660 行全部为协议交互；`xdg_toplevel#30.set_title("Recorder Tuner")` 出现 1 次；`wl_surface#28.commit()` 与 `.attach()` 多次（含 420x560 逻辑尺寸窗口的持续提交）；`xdg_toplevel` 121 行、`xdg_wm_base` 39 行；`fatal/error` 无匹配。说明 Wayland 窗口已创建并持续提交帧。
+- 进程清理：所有实验进程均已退出（`pgrep -x recorder-tuner` 输出 none）；未修改 PipeWire/PulseAudio 配置，未加载/卸载任何 module，未做 null-sink 实验。
+- 未取得 UI 窗口像素截图：桌面当前有其他全屏应用占屏，`spectacle -b -n -m -o /tmp/qa/shot.png`（exit 0）拍到的是其他程序窗口，不含调音器；因此 UI 视觉验收以代码走读 + 协议日志为准，未使用 UI 截图作为证据。
+
+## 7. 需求审阅（代码走读，未改源码）
+
+### 7.1 A4 基准与音名 / cents
+
+- `crates/tuner-core/src/pitch.rs:102-130`：`midi = 69 + 12*log2(f/a4_hz)`、`nearest = midi.round()`、`cents = (midi - nearest)*100` 钳到 `[-50, 50]`、`octave = m.div_euclid(12) - 1`、`name = note.symbol()+octave`，与 DESIGN §5.3 一致。
+- `--reference` 写入 `TunerConfig.a4_hz`（`crates/tuner-app/src/main.rs:58-70`），范围 `[400, 480]` 由 `config.rs:93-103` 校验；`pitch::analyze` 使用该基准（`pipeline.rs:184-186`）。
+- 测试覆盖：440→A4/0、220→A3、880→A5、442（A4=440）≈+7.85 cents、261.63→C4、A4=442 时 442→A4/0（`pitch.rs:140-208`），全部绿。
+
+### 7.2 显示与 §5.5 / §7.3
+
+- `pipeline.rs:150-196`：每 hop 产出 `DisplayState`；`current_freq_hz/current_dbfs` 来自本帧原始最高峰（经 `silence_dbfs` 门限过滤），无论是否刷新都报告；无有效信号时 `current_freq_hz=None`、`current_dbfs=-120.0`；`held_freq_hz`/`held_dbfs` 来自 `HoldState`，`pitch` 由 `pitch::analyze(held_freq_hz, a4_hz)` 得到。符合 §5.5。
+- 刻度条：`widgets/meter.rs:75-158` 在 x=70..350、y=110..156 绘制 40 根竖条；颜色映射 `-50→#6EE86E`、`-25→#B9E84D`、`0→#FFE066`、`+25→#FF9E4A`、`+50→#FF5B4D`；标签 `-50`/`0`/`+50` 白色 12px；游标宽 3、高 50，|cents|≤5 时 `#EAF6FF`，含上下三角；无 held 音高时隐藏游标。符合 §7.3。
+- 七段数字：`widgets/seven_seg.rs:47-227` 三格 glyph（符号/十位/个位），`+7`→[Plus, Blank, 7]、`-12`→[Minus,1,2]、`0`→[Blank,Blank,0]；段色 `|cents|≤5` → `#C9FFD2`、≤15 → `#DFF1FF`、>15 → `#FFD9A6`；无信号三格全暗。符合 §7.3。布局 `GLYPH_X=[129,187,245]`、宽 46/高 88/间距 12，居中于 210。
+- 音名 / Hz / dB：`widgets/mod.rs:152-201` 音名 `A4`/`C#4` 蓝色 24px 居中 (210,275)；Hz 左对齐 (70,315) 用 `held_freq_hz`（格式 `440.3 Hz`）；dB 右对齐 (350,315) 用 `current_dbfs`（本帧原始最高峰，`--.- dB` 无有效峰时）。符合 §7.3。
+- 状态行：`widgets/mod.rs:204-271` `A4=440 Hz | hold -21.4 dB | 10 dB/s`、`LIVE`/`HOLD`/`Waiting for sound...`、错误红字 `#FF5B4D`、底部 `recorder - tuner`。符合同意（用 ASCII `|` 分隔以遵守仅 ASCII 要求）。
+- 配色/尺寸常量在 `theme.rs:11-44`，窗口 420×560 在 `main.rs:99-104`；标题 `Recorder Tuner`（协议日志实测 `set_title("Recorder Tuner")`）。符合 §7.1/§7.3。
+
+### 7.3 hold 逻辑（§5.4）
+
+- `hold.rs:70-146`：
+  - `k = 10^(-decay_db_per_sec * dt / 10)`（`decay_factor`，行 59-61）；
+  - 旧 `held.power * k` 衰减，与当前峰线性功率严格比较 `cur.power > dec.power` 才刷新；相等保持旧频率；
+  - 当前峰若 `power < floor_power` 经 `filter` 视为无有效峰（行 94-95，`>= floor` 有效，等价于 `< floor` 无效）；
+  - 无当前峰时仅衰减，衰减后 `< floor_power` 清空 `held`；held 非有限则清空；
+  - `dt_secs = hop / sample_rate`（`pipeline.rs:72`），`decay=0` 时 `k=1`；`held_dbfs` 钳 `[-120,+6]`（`dsp::power_to_dbfs`）。
+  - 状态只保留 `HeldPeak { freq_hz, power }`，无记忆。符合 §5.4。
+- 测试覆盖强→弱保持、相等保持、更强刷新、长时间静音清空、dt 可乘性、decay=0（`hold.rs:170-285`），全部绿。
+
+### 7.4 UI 元素与 ASCII
+
+- UI 元素齐全：背景/外壳/内面板（`widgets/mod.rs:120-149`）、40 段刻度 + 游标、七段大数字、音名、Hz、本帧原始峰 dB、保持 dB/衰减/A4 状态行、LIVE/HOLD/Waiting、错误红字、底部标题。均已实现。
+- canvas 文本仅 ASCII：在 tuner-app 各源码的字符串字面量中检查未见非 ASCII；`fmt.rs` 的 `+`/`-`/空格、`--`、`---.- Hz`、`--.- dB`、`LIVE`、`HOLD`、`Waiting for sound...`、`recorder - tuner` 均为 ASCII。grep 非 ASCII 字面量结果为空。
+- x11 后端：无（见第 4 节）；运行在 Wayland 合成器上，未打开 X11/XWayland 显示（依赖树也无 x11 crate）。
+
+### 7.5 其他契约核对
+
+- `config.rs` 默认值与范围符合 §6；`dsp.rs` Hann 窗 `0.5*(1-cos(2πi/(N-1)))`、`P[k]=|X[k]|²/(S1/2)²`、单边谱、bin 搜索范围、对数抛物线插值 `δ∈[-0.5,0.5]`、`dbfs=10log10(max(P,1e-12))` 钳 `[-120,+6]`，符合 §5.2；`silence_dbfs()` 返回 -120。
+- `audio.rs`：回调仅下混 + `try_send`，满则丢弃并计数，无分配/打印/阻塞（`audio.rs:520-551`）；`CaptureHandle` 持有 worker 线程，Drop/stop join；`CaptureReader::drain_into` 非阻塞；`live_capture_smoke` 实测通过。
+- bridge：有界 channel → pipeline 线程 → `Slot` latest-wins（Condvar）→ `Subscription` stream；`CaptureHandle` 由 pipeline 线程持有并最终 `stop`。符合 §7.4。
+- docs 检查：`docs/` 目录为空，**缺少 DESIGN §3.1 / AGENTS 期望的 `docs/research.md`**（研究 agent 产物）；`README.md` 存在（lead 所有）。
+
+## 8. 缺陷清单
+
+### 严重
+
+无。构建、测试、clippy、fmt、doc、x11 依赖隔离、Wayland 运行全部通过；未发现会影响正确性或崩溃的缺陷。
+
+### 一般
+
+- **D-1 `DeviceInfo.is_default` 恒为 false；`--list-devices` 永不显示 `(default)`**
+  - 位置：`crates/tuner-core/src/audio.rs:149-167`（默认名比对 `default_name.as_deref() == Some(name.as_str())`），输出位置 `crates/tuner-app/src/main.rs:72-96`。
+  - 证据：
+    - 实测 `./target/release/recorder-tuner --list-devices` exit 0，输出设备列表**没有任何 `(default)` 标记**。
+    - cpal 0.18.2 源码（`/me/fakehome/.cargo/registry/src/.../cpal-0.18.2/src/host/alsa/mod.rs:141-146`）的 `default_device()` 把描述名设为 `"Default Audio Device"`；而 `input_devices()` 枚举的设备名是 ALSA PCM 描述（实测输出 `Discard all samples ...`、`PipeWire Sound Server`、`HD-Audio Generic, ALC274 Analog` 等），`Default Audio Device` 不在列表中，因此比对永远失败。
+    - 按 README 示例尝试 `--device alsa_input.pci-0000_05_00.6.analog-stereo` 运行 3s 后检查 `/proc/<pid>/task/*/comm`：无 `tuner-audio` / `tuner-pipeline` / `cpal_alsa_in` 线程（采集初始化失败，`App::new` 捕获错误并在 canvas 红字显示，stderr 为空）；进程存活仅因 GUI 开窗。`--device "HD-Audio Generic, ALC274 Analog"` 则有音频线程，采集成功。
+  - 影响：默认设备无法在列表/CLI 中识别；用户按系统默认源名（`pactl get-default-source`）或 README 示例指定设备会静默失败到 UI（stderr 不打印，CLI 仍开窗）。
+  - 最小建议（由 lead 派 core 修，qa 未改）：在 `input_devices()` 中用 `device.id()` / 默认设备 PCM 识别默认，或把默认设备（描述名 `Default Audio Device`）单独合成条目并标 `is_default=true`，同时在 `resolve_input_device` 接受 `default` / `Default Audio Device` 名称；或至少让 `resolve_input_device` 在某名称恰好等于系统 PulseAudio/PipeWire 默认 source 名时能报清晰错误/提示。
+- **D-2 README.md 的设备示例与实际输出不一致**
+  - 位置：`README.md:68-74` 示例写 `alsa_input.pci-0000_05_00.6.analog-stereo (default)  48000 Hz`。
+  - 证据：实测 `--list-devices` 输出中无此设备名且无 `(default)`；`--device alsa_input.pci-0000_05_00.6.analog-stereo` 实测采集未打开（见 D-1）。
+  - 影响：用户照文档操作会得到 GUI 红字错误。建议 lead 更新 README 示例为实测可用的设备名（如 `HD-Audio Generic, ALC274 Analog`）与真实输出格式；若 D-1 修复，同步更新。
+- **D-3 `--decay -1` 以 clap 的 `unexpected argument '-1'` 退出，而非配置范围错误**
+  - 位置：`crates/tuner-app/src/main.rs:25-27`（decay 未设置 `allow_hyphen_values = true`；`silence_db` 在 50 行已设置）。
+  - 证据：`./target/release/recorder-tuner --decay -1` → exit 2，`error: unexpected argument '-1' found` + Usage；非 `decay_db_per_sec ... got -1`。无 panic，仍满足「非零退出」的字面要求，但错误信息不解释合法范围。
+  - 影响：同类 `--reference -1`、`--min-freq -1`、`--max-freq -1` 应也会如此（clap 行为推断，未逐一实测）。建议给这些 f64 参数加 `allow_hyphen_values = true`，使其落入 `TunerConfig::validate()` 的清晰范围错误；或在 help 中接受 `--decay=-1` 写法。严重性一般（低风险，错误仍清晰可读）。
+
+### 备注
+
+- **N-1 缺少 `docs/research.md`**：`docs/` 为空（`ls -la docs` 无文件）。DESIGN §3.1/§8 与 AGENTS 的角色表期望 research agent 产出该依赖调研笔记；本次验收无法核对 research 结论。建议 lead/research 补写或说明未产出的原因；不影响功能代码验收。
+- **N-2 运行时无日志输出**：release 二进制在 GUI 运行期间 stdout/stderr 均为空，无 wgpu adapter/backend、无音频设备/采样率信息；渲染与采集证据只能从 `/proc/<pid>` 线程/映射/fd 与 `WAYLAND_DEBUG=client` 获得。DESIGN 未强制日志，但建议（可选）加入 `log`/`env_logger`（DESIGN §3.2 列为可选）便于排障，尤其 combine 设备名失败时 CLI 应能打印错误（当前 `--device` 失败仅在 UI 红字）。
+- **N-3 `--list-devices` 输出含 ALSA 插件虚拟设备与重复项**：实测列出 `Discard all samples ...`、`Rate Converter Plugin ...`、`JACK Audio Connection Kit`、`PipeWire Sound Server`、`PulseAudio Sound Server`、多个重复的 `HD-Audio Generic, ALC274 Analog`（48000 Hz）。这是 cpal ALSA 枚举的结果，不是 liveness 失败；但用户可读性差且同名设备 `resolve_input_device` 只取第一个（`audio.rs:267-283`）。建议文档说明或过滤虚拟插件，属可选改进。
+- **N-4 `docs/qa-report.md` 截图限制**：桌面有其他全屏应用，无法拍到本程序窗口；UI 代码走读与协议日志已覆盖元素/文本/颜色检查，未做像素级视觉验收。
+
+## 9. 验收结论
+
+- 构建（debug/release）、测试（71 passed / 1 ignored 且 ignored 项单独跑通）、clippy `-D warnings`、fmt、doc：全部 exit 0，通过。
+- 依赖树无 x11/x11-dl/xkbcommon-x11，iced 仅启用 wayland；X11 后端未启用：通过。
+- CLI：`--version`/`--help`/`--list-devices` exit 0；`--fft-size 100`、`--silence-db -200`、`--reference 999` exit 2 且错误清晰无 panic；`--decay -1` exit 2 但错误属于 clap 参数解析（D-3）。
+- Wayland GUI：默认设备与 `--reference 442` 的 `timeout 12s/6s/8s` 均 124、无 panic/Wayland 错误、音频线程与 PipeWire fd 存在、wgpu 走 Vulkan/EGL + NVIDIA；`--device alsa_input.pci-...` 不能采集但窗口仍存活（D-1/D-2）。全部进程已清理，无残留。
+- 需求审阅：A4 可配、音名/cents、刻度、七段、音名/hold Hz/本帧原始 dB、hold 逻辑、ASCII 文本、UI 元素与 Wayland-only 均符合 DESIGN；无严重缺陷。
+- 未关闭项：D-1（core 修 `is_default`/默认设备识别）、D-2（lead 改 README 示例）、D-3（可选修 clap hyphen）、N-1（补 `docs/research.md`）、N-2/N-3（可选日志/设备枚举可读性）。建议 lead 派 core 修 D-1/D-3，自己处理 D-2/N-1 后进入最终提交。
+
+## 10. 修复后复验（addendum）
+
+- 复验日期：2026-12-24（fixer 修复 D-1/D-3/N-2，lead 更新 D-2 与补写 N-1 之后）。
+- 前提：`target/release/recorder-tuner` 的 mtime 为 16:04:03，晚于 `crates/tuner-core/src/audio.rs`（16:02:41）与 `crates/tuner-app/src/main.rs`（16:02:08），release 产物包含最新源码；所有命令仍在 `/me/recorder` 下执行。本节只追加，未修改报告原文与任何源码/其他文件。
+
+### 10.1 测试与静态检查
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo test --workspace` | 0 | tuner-app `18 passed; 0 failed; 0 ignored`；tuner-core `59 passed; 0 failed; 1 ignored`；doc-tests 0（合计 77 passed / 1 ignored）；ALSA `/dev/dsp` 噪声照旧，不影响结果 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 无 warning |
+| `cargo fmt --all -- --check` | 0 | 无输出 |
+
+### 10.2 CLI 复验
+
+| 命令 | 退出码 | 输出摘要 |
+|---|---|---|
+| `./target/release/recorder-tuner --list-devices` | 0 | 共 18 条设备；`Default Audio Device (default)  48000 Hz` 恰好 1 条（`grep -c '(default)'` = 1）；其余条目无 `(default)`；stderr 仅有 `/dev/dsp` 系统噪声 |
+| `./target/release/recorder-tuner --decay -1` | 2 | `error: invalid configuration: decay_db_per_sec: must be a finite value in [0, 120], got -1` |
+| `./target/release/recorder-tuner --reference -1` | 2 | `error: invalid configuration: a4_hz: must be a finite value in [400, 480], got -1` |
+| `./target/release/recorder-tuner --min-freq -1` | 2 | `error: invalid configuration: min_freq_hz: must be finite and >= 20, got -1` |
+
+### 10.3 设备运行复验
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `timeout 5s ./target/release/recorder-tuner --device default` | 124 | stdout/stderr 均空；无 `audio initialization failed`；采集与 bridge 启动成功、事件循环存活；结束后 `pgrep -x recorder-tuner` 无残留 |
+| `timeout 5s ./target/release/recorder-tuner --device alsa_input.pci-0000_05_00.6.analog-stereo` | 124 | stderr 打印 `error: audio initialization failed: input device not found: alsa_input.pci-0000_05_00.6.analog-stereo (available input devices: ... Default Audio Device)`；GUI 仍开窗存活；无残留 |
+
+### 10.4 文件与实现核对
+
+- `docs/research.md` 存在，86 行，含依赖/API 调研结论（首行注明由 lead 汇总已核验结论，research agent 曾超时）。
+- `README.md` 已更新：`--device` 说明加入 `default` / `Default Audio Device` 指向默认输入；`--list-devices` 示例改为实测格式 `Default Audio Device (default)  48000 Hz`，并提示列表含插件/重复条目。
+- `DESIGN.md:317` 增加默认设备与错误打印说明（`Default Audio Device` 通常不在枚举结果中；`input_devices()` 保证有且仅有一个 `(default)`；打开失败同时打印 stderr）。
+- `crates/tuner-core/src/audio.rs:179-218`：`input_devices()` 将默认设备并入列表并保证唯一 `is_default=true`；`audio.rs:326-333`：`resolve_input_device` 接受忽略大小写的 `default` 与默认设备名；实测 `--list-devices` 与代码一致。
+- `crates/tuner-app/src/main.rs`：`reference`、`decay`、`min-freq`、`max-freq`、`silence-db` 均带 `allow_hyphen_values = true`，负值进入 `TunerConfig::validate()` 范围校验。
+- `crates/tuner-app/src/app.rs:37`：音频初始化失败时 `eprintln!("error: audio initialization failed: {message}")`。
+
+### 10.5 缺陷关闭情况
+
+| 编号 | 状态 | 复验依据 |
+|---|---|---|
+| D-1 `is_default` 恒 false / 默认设备不可选 | 已关闭 | `--list-devices` 有且仅有一条 `Default Audio Device (default)`；`--device default` 启动无错误 |
+| D-2 README 设备示例与实测不符 | 已关闭 | README 示例已更新为实测格式 |
+| D-3 负值参数未落入范围校验 | 已关闭 | `--decay -1` / `--reference -1` / `--min-freq -1` 均 exit 2 且为 `invalid configuration: ...` 范围错误 |
+| N-1 缺 docs/research.md | 已关闭 | `docs/research.md` 存在（86 行） |
+| N-2 设备初始化失败不打印到 CLI | 已关闭 | `--device alsa_input...` stderr 出现 `error: audio initialization failed: ...` |
+| N-3 设备列表含插件/重复条目 | 仍为备注 | 实测列表仍含 ALSA 插件虚拟设备与重复 `HD-Audio Generic, ALC274 Analog`；README 已提示，未过滤（可选改进） |
+| N-4 未取得 UI 像素截图 | 仍为备注 | 本次复验未做 UI 截图（桌面占屏限制同前）；UI 验收仍以代码走读与 `WAYLAND_DEBUG` 协议日志为准 |
+
+### 10.6 复验结论
+
+复验全部通过：测试 77 passed / 1 ignored（app 18 + core 59）、clippy/fmt exit 0；默认设备识别唯一且 `--device default` 可运行；负值参数给出清晰范围校验错误（exit 2）；设备失败错误已打印 stderr；`docs/research.md` 与 README 示例已补齐；无残留进程。D-1/D-2/D-3/N-1/N-2 均已关闭；仅 N-3、N-4 保持备注（不阻断验收）。无严重缺陷，验收通过。
