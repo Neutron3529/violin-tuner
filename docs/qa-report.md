@@ -290,4 +290,77 @@ F-1 修复后的残留限制（均已核实，不阻断验收；建议后续按�
 
 ### 10.8.5 复验结论
 
-复验通过：`cargo test --workspace` 为 tuner-app 22 passed、tuner-core 59 passed / 1 ignored，clippy、fmt exit 0；`--device default` 退出 124、无 stderr、音频线程齐全；`--device alsa_input...` 约 24ms 即报 not found（非瞬态立即返回，符合要求）；两项运行后无残留进程。代码确认仅瞬态重试、最多 5 次、间隔 250ms、返回最后错误、无自动设备回退，UI 瞬态提示已加。F-1 关闭，残留限制如上；N-3、N-4 仍为备注。无严重缺陷，验收通过。
+复验通过：`cargo test --workspace` 为 tuner-app 22 passed、tuner-core 59 passed / 1 ignored，clippy、fmt exit 0；`--device default` 退出 124、无 stderr、音频线程齐全；`--device alsa_input...` 约 24ms 即报 not found（非瞬态立即返回，符合要求）；两项运行后无残留进程。代码确认仅瞬态重试、最多 5 次、间隔 250ms、返回最后错误、无自动设备回退，UI 瞬态提示已加。F-1 关闭，残留限制如上；N-3、N-4 仍为备注。无严重缺陷，验收通过
+
+## 11. 增量需求复验
+
+- 复验日期：2026-12-24；代码基线 HEAD `9b4d54e`（`feat(ui): 界面内切换音源与实时/手工 A4 基准调整`），工作区干净；新增需求实现见 `crates/tuner-app/src/{app,bridge,widgets/mod}.rs` 与 `crates/tuner-core/src/pipeline.rs`，DESIGN §7.3/§7.5/§7.6/§8、README、docs/research.md 已由 lead 同步。本节只追加，未修改报告原文，未改源码或其他文件，未 commit。
+- 新增未尽需求说明：lead 另派 fixer3 实现 `input_devices()` 过滤（除 default 外过滤 `sample_rate_hint=None` 的设备），尚未落地；其复验将在后续单独追加，不纳入本次结论。
+
+### 11.1 测试、静态检查、构建与 x11 隔离
+
+| 命令 | 退出码 | 摘要 |
+|---|---|---|
+| `cargo test --workspace` | 0 | tuner-app `46 passed; 0 failed; 0 ignored`；tuner-core `62 passed; 0 failed; 1 ignored`；doc-tests 0（合计 108 passed / 1 ignored） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 无 warning |
+| `cargo fmt --all -- --check` | 0 | 无输出 |
+| `cargo build --release --workspace` | 0 | `Finished release profile ... in 0.10s`（产物为最新） |
+| `cargo tree -p tuner-app -i x11` | 101 | `error: package ID specification 'x11' did not match any packages` |
+| `cargo tree -p tuner-app -i x11-dl` | 101 | 无匹配 |
+| `cargo tree -p tuner-app -i xkbcommon-x11` | 101 | 无匹配 |
+| `cargo tree -p tuner-app -e features` 中 `grep -in x11` | grep 1 | 无匹配（x11 隔离不回归） |
+
+### 11.2 GUI 冒烟与运行证据
+
+| 命令 | 退出码 | stdout/stderr | 摘要 |
+|---|---|---|---|
+| `timeout 5s ./target/release/recorder-tuner --device default` | 124 | stdout 0 B；stderr 80 B | stderr 为 `ALSA lib pcm_oss.c:404:(_snd_pcm_oss_open) [error.] Cannot open device /dev/dsp`（README 已说明的系统库噪声），无 panic、无程序错误；2s 时 `/proc/<pid>` 有 `tuner-audio`、`tuner-pipeline`、`cpal_alsa_in`、`alsa-pipewire` 线程及 PipeWire memfd（采集已起） |
+| `timeout 5s ./target/release/recorder-tuner --reference 432` | 124 | stdout 0 B；stderr 161 B | stderr 为上述 `/dev/dsp` 噪声 + `ALSA lib pcm_dsnoop.c:572:(snd_pcm_dsnoop_open) [error.pcm] unable to open slave`；同样有 3 个采集/pipeline 线程与 PipeWire memfd；无 panic、无 `audio initialization failed` |
+| `pgrep -x recorder-tuner`（两项运行后） | — | — | 无残留（none） |
+
+注：stderr 的 ALSA `/dev/dsp`/`dsnoop` 噪声来自启动时设备枚举/ALSA 探测，README 已说明，不作为程序错误或验收失败依据。
+
+### 11.3 代码走读核对（未改源码）
+
+**core：`crates/tuner-core/src/pipeline.rs`**
+- `:143-157` `set_a4_hz(&mut self, a4_hz)`：校验 `is_finite()` 且 `A4_HZ_RANGE.contains`（`[400, 480]`），非法返回 `ConfigError` 且不改旧值；成功仅 `self.config.a4_hz = a4_hz`，不重建 `SpectrumAnalyzer`、不触碰 `ring`/`filled`/`hop_accum`/`hold`/`window`。`analyze_frame` 使用 `self.config.a4_hz` 计算 pitch（`:207-209`），下一 hop 起生效，既有 hold 频率保留。
+- 测试覆盖：非法值 399/481/NaN/±Inf 拒绝且保持旧值、边界 400/480 接受（`:471-493`）；同一 440 Hz 流中切到 432 后 hold 不被清空且 cents ≈ +31.8（`:496-539`）；A4=432 时 432 Hz 正弦 ≈ 0 cents（`:542-555`）。
+- 未发现越界/重建/清 hold 行为，符合 §7.6 与 §8 的契约。
+
+**bridge：`crates/tuner-app/src/bridge.rs`**
+- `BridgeCommand::SetA4(f64)`（`:130-135`）；`COMMAND_CAPACITY = 16`（≥8，`:139`）；`Bridge::set_reference` 经 `send_command` 发送，通道断开返回错误字符串（`:141-146`、`:165-171`）；`spawn` 创建 bounded 命令通道（`:239-253`）并把接收端交给 pipeline 线程。
+- `pipeline_loop` 每轮开始先 `try_recv` 清空命令（`:293-304`）：`SetA4` 调 `engine.set_a4_hz`，失败发布 `Message::Error(error.to_string())`；随后才 drain 样本与 `push_samples`，保证新基准影响紧接着分析的 hop；不重开音频、不重置 engine。测试覆盖命令往返与通道关闭错误（`:424-434`）。
+
+**app：`crates/tuner-app/src/app.rs`**
+- `Message` 枚举含 `Sample/Error/DevicePrev/DeviceNext/ReferenceStep(i32)/ReferenceSet(f64)`（`:17-31`），符合 §7.5。
+- 设备初始 `resolve_initial_device`（`:80-105`）：显式 `--device Some(name)` 先忽略大小写精确匹配，再忽略大小写包含匹配；命中 → `Some(idx)` + 规范名，未命中 → `None` + 请求名；`None` 请求时取 `is_default` 条目，否则 `None` + `Default Input`。测试 `:318-359` 覆盖精确优先（"usb" 命中 "USB" 而非先出现的 "USB Mic Model A"）、子串、未命中、空列表。
+- 轮转 `rotate_device_index`（`:49-59`）：len=0 → None；None+向前→Some(0)、None+向后→Some(len-1)；Some(i)→`(i+1)%len` / `(i+len-1)%len`；测试 `:257-286` 覆盖 len 0/1/2/3 正反回绕。
+- `step_device`（`:158-191`）：`len <= 1` 直接返回（`:160-162`）；先把旧 bridge `take()` 后 `stop()` 再 `drop()`，确认旧流已停，再 `spawn` 新设备（`:167-171` 先于 `:180`）；先更新 `device_index=Some(index)`、`device_label` 并清 `display`；spawn 成功清 `error`，失败设 `bridge=None`、保留已更新的 idx/label（箭头可继续轮转）、`error=startup_error_text(...)`；设备名取 `self.devices[index].name`，失败重试复用瞬态规则（F-1 已实现）。
+- `ReferenceStep`：`delta == 0` 忽略（`:195-197`）；`reference_stepped`（`:66-73`）用 `clamp(400, 480)`，非有限兜底默认 440；`apply_reference` 更新 `self.config.a4_hz` 立即生效到状态行/控制行，若存在 bridge 则 `set_reference(next)`，通道关闭仅 `eprintln!` 不崩；`ReferenceSet` 由 `apply_reference` 防御性校验 finite 且在 `[400,480]` 且与当前不同才更新，否则静默忽略（`:205-221`）。测试 `:288-316`（440→441/439、400-1→400、480+1→480、非有限）、`:391-440`（ReferenceSet 432.5/432.0/边界、399.9/480.1/NaN/Inf 忽略；Step 8 次 440→432）。
+- 订阅重建：`subscription()` 返回 `Subscription::run_with(bridge.source(), ...)`（`:236-241`）；`BridgeSource` 的 `Hash` 以 `Arc::as_ptr` 身份计算（`bridge.rs:100-104`），新 `spawn` 创建新 `Arc<Slot>` → hash 改变；旧 bridge stop/drop 关闭旧 slot，旧流自然结束，新 subscription 因 hash 不同重建。无桥时 `Subscription::none()`。
+
+**widgets：`crates/tuner-app/src/widgets/mod.rs`**
+- 命中矩形与 §7.3 完全一致（`:66-74`）：`DEVICE_PREV [70,102)x[338,362)`、`DEVICE_NEXT [318,350)x[338,362)`、`A4_DOWN [70,116)x[368,392)`、`A4_UP [304,350)x[368,392)`、`A4_VALUE [116,304)x[368,392)`；`HitRect::contains` 左闭右开（`:42-50`），绘制 `draw_button`/`draw_reference_editor` 直接用相同 `HitRect::origin()/size()`（`:561-588`、`:623-629`），坐标同源。
+- `action_at`（`:519-535`）：device_count>1 时按命中返回 DevicePrev/Next，否则箭头不产生动作；A4 ±1 始终有效；按钮外 None。测试 `:776-858` 覆盖四按钮中心、外点、边界左闭右开、device_count 1/0 时箭头禁用而 A4 仍有效。
+- 设备文本 `device_row_text`（`:551-558`）：1 起始 `Device i/n: <name>`；index None → `Device -/n`；`truncate_device_name`（`:541-548`）超 26 字符保留 26 + `...`；测试 `:861-894`。`device_count <= 1` 时 `draw_controls` 将箭头 `enabled=false` 着色 `COL_TEXT_DIM`（`:592-594`）。
+- A4 行文本 `A4 = {:.1} Hz` 居中 (210, 376)、13px COL_TEXT（`:610-618`）；按钮文字 `-1`/`+1`。
+- 编辑态 `ReferenceEdit`（`:128-190`）：初始 buffer `{:.1}` 且 `replace_all=true`；`type_text` 仅接受 ASCII 数字与 `.`、`,` 规范成 `.`；首个接受字符清除预填；总字符数上限 5（`:161-163`）；`fraction_full` 保证最多 1 位小数（`:169-175`），多余小数位/重复点/字母忽略；`backspace` 首字符清空预填，否则删尾，并清除旧错误。
+- `parse_reference_input`（`:345-373`）：trim 空→Empty；逐字符只允许数字与一个点、小数位 ≤1，否则 Format；解析后 finite 且 `[400,480]`，否则 Range；`432.`/`432`/`400`/`480` 接受，"432,5"/2 位小数/`.`/负数/空拒绝。提示文案（`:376-381`）：Empty/Format → `invalid A4; e.g. 432.5`，Range → `A4 must be 400-480 Hz`，均为 ASCII。
+- 事件与行为：`Program::update(&self, state: &mut Self::State, event: &canvas::Event, bounds, cursor) -> Option<canvas::Action<Message>>`（`:207-224`）；`TunerControlState` 持久 `edit: Option<ReferenceEdit>`（`:192-202`）；左键仅 `ButtonPressed(Left)` 经 `cursor.position_in(bounds)`（`:215-216`）。`left_click`（`:276-297`）：编辑中点值区保持编辑；点非值区先取消草稿，若命中按钮照常派发按钮消息，否则仅重绘捕获；未编辑时点值区进入编辑态，否则 `action_at` 派发。`key_pressed`（`:299-338`）：Esc 取消；Backspace 删字；Enter 解析成功且与当前不同 → `publish(Message::ReferenceSet(v)).and_capture()`、相同仅重绘、非法保留编辑态并设 error；其余按键/文本消费并 `type_text`；无编辑时按键返回 None。测试 `:995-1110` 覆盖开始编辑、键入 432.5、Enter 提交 ReferenceSet(432.5)、非法 500 保留+Range、Esc 取消、相等不派发、编辑中点按钮取消草稿并派发 DevicePrev、点外取消、无编辑按键不消费；`Action` 消息用 `into_inner().0` 提取验证。
+- 布局不重叠：信息行 Hz/dB y=315（`:493-512`）、设备行 [338,362)、A4 行 [368,392)、非法提示 y=402 9px（`:652-660`）、错误区 y=420 11px（`:711-722`）、状态行 y=472（`:680-687`）、底部 y=509；13px 的 A4 文本顶 376 到约 389 < 392，提示 402+9≈411 < 420，无重叠。
+- ASCII：对 `crates/tuner-app/src/` 所有字符串字面量执行 `grep -rnP` 非 ASCII 字符检查，结果为空；新增字符串 `<`/`>`/`-1`/`+1`/`Device ...`/`A4 = ...`/`_`/提示均 ASCII。
+- 真实 API：源码用 `use iced::{... mouse}` + `canvas::{self, ...}`，调用 `canvas::Action::publish(...)` / `canvas::Action::request_redraw().and_capture()`；`Program::State = TunerControlState`；`draw(&self, state: &Self::State, ...)` 接收持久 State。build/clippy `-D warnings` 通过，与 docs/research.md 订正的 iced 0.14 API 一致（非 `iced_runtime::Action`）。
+
+### 11.4 需求结论与风险
+
+- 两新需求满足：
+  - 界面内切换音源：DevicePrev/DeviceNext、四命中矩形与绘制同源、部分设备列表轮转（None/Some、len<=1 忽略）、切换先 stop/drop 旧 bridge 再 spawn 新设备、失败保留 idx/label 可继续、新 BridgeSource 触发订阅重建；`device_count<=1` 禁用箭头、Reference 仍可用。
+  - A4 实时/手工小数调整：`-1/+1` 步进 1 Hz、`[400,480]` 钳制/边界不报错；点击值区编辑态、最多 1 位小数、≤5 字符、逗号规范化、Backspace/Enter/Esc/点外/点按钮行为、非法保留草稿+红字提示；`set_a4_hz` 仅更新 config 不影响 analyzer/hold，下一 hop pitch 生效；App 侧 ReferenceSet 防御性校验。
+- 列表长度/设备轮转可接受：实测当前 `--list-devices` 18 条（含 `Default Audio Device` 唯一 default 与 ALSA 插件/重复条目，见 10.2 与 10.7）；按列表照常轮转，可能选中虚拟/占用设备并显示错误但箭头继续，属 DESIGN §7.6 约定范围。
+- 默认设备路径不回归：`--device default` 退出 124、stderr 仅 80B ALSA `/dev/dsp` 噪声、采集/pipeline 线程与 PipeWire fd 齐全；无 panic。
+- 风险/限制（不阻断验收）：
+  - 真实鼠标点击/键盘事件无法在本环境自动化注入（桌面被其他应用占屏且不便操作），以单元测试（`action_at`、`left_click`/`key_pressed`、`parse_reference_input`、编辑态测试）与源码核对为准，未做像素级点击验证。
+  - 设备切换在 `update` 同步执行 stop 旧 bridge 再 spawn：正常切换毫秒级；遇瞬态错误时最多约 1s 阻塞 UI（5×250ms），DESIGN §7.6 已接受。
+  - `set_a4_hz` 在新基准门槛下，DisplayState 的 pitch 有最多一 hop 混合过渡期（§7.6 明示），控制行立即显示新值，属预期。
+  - 设备列表尚含 `sample_rate_hint=None` 的 ALSA 插件设备（未过滤）；lead 已派 fixer3 实现过滤，本次不判定为缺陷，另做过滤复验（见后续补充）。
+- 验收结论：增量需求复验通过（tests 108 passed / 1 ignored、clippy/fmt/build 0、x11 隔离维持、GUI 124 无程序错误/无残留）；两新需求与契约一致。无新增严重缺陷；未覆盖项仅为真实指针自动化（以单元测试+走读替代）。
