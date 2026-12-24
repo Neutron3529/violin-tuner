@@ -1,6 +1,6 @@
 //! Streaming pipeline: sliding window, hop trigger, FFT analysis, peak-hold and pitch reporting.
 
-use crate::config::{ConfigError, TunerConfig};
+use crate::config::{A4_HZ_RANGE, ConfigError, TunerConfig};
 use crate::dsp::{self, SpectrumAnalyzer};
 use crate::hold::{HoldState, PeakInput};
 use crate::pitch::{self, PitchInfo};
@@ -133,6 +133,29 @@ impl TunerEngine {
         &self.config
     }
 
+    /// Updates only the A4 reference frequency used for pitch mapping.
+    ///
+    /// The value must be finite and inside `[400, 480]` Hz, otherwise a [`ConfigError`] is
+    /// returned and the engine keeps its previous reference. A successful update does not
+    /// rebuild the analyzer and leaves the sliding window, hop cadence and peak-hold state
+    /// untouched, so the next analysed hop reuses the new reference for already held
+    /// frequencies.
+    pub fn set_a4_hz(&mut self, a4_hz: f64) -> Result<(), ConfigError> {
+        if !a4_hz.is_finite() || !A4_HZ_RANGE.contains(&a4_hz) {
+            return Err(ConfigError::new(
+                "a4_hz",
+                format!(
+                    "must be a finite value in [{}, {}], got {}",
+                    A4_HZ_RANGE.start(),
+                    A4_HZ_RANGE.end(),
+                    a4_hz
+                ),
+            ));
+        }
+        self.config.a4_hz = a4_hz;
+        Ok(())
+    }
+
     /// How many new samples are still needed before the next state is emitted.
     ///
     /// Zero means the next pushed sample completes a hop.
@@ -216,6 +239,14 @@ mod tests {
         TunerConfig {
             fft_size: 8192,
             hop_size: 4096,
+            ..TunerConfig::default()
+        }
+    }
+
+    fn config_4k() -> TunerConfig {
+        TunerConfig {
+            fft_size: 4096,
+            hop_size: 2048,
             ..TunerConfig::default()
         }
     }
@@ -434,5 +465,92 @@ mod tests {
     fn sample_rate_is_reported() {
         let engine = TunerEngine::new(config_8k(), FS).unwrap();
         assert_eq!(engine.sample_rate(), FS);
+    }
+
+    #[test]
+    fn set_a4_hz_rejects_out_of_range_and_non_finite_values() {
+        let mut engine = TunerEngine::new(config_4k(), FS).unwrap();
+        assert_eq!(engine.config().a4_hz, 440.0);
+
+        for bad in [399.0, 481.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = match engine.set_a4_hz(bad) {
+                Ok(()) => panic!("accepted invalid a4_hz {bad}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.field, "a4_hz");
+            assert_eq!(
+                engine.config().a4_hz,
+                440.0,
+                "changed after rejecting {bad}"
+            );
+        }
+
+        // Inclusive boundaries are legal.
+        assert!(engine.set_a4_hz(400.0).is_ok());
+        assert_eq!(engine.config().a4_hz, 400.0);
+        assert!(engine.set_a4_hz(480.0).is_ok());
+        assert_eq!(engine.config().a4_hz, 480.0);
+    }
+
+    #[test]
+    fn set_a4_hz_recomputes_pitch_without_clearing_hold() {
+        let mut engine = TunerEngine::new(config_4k(), FS).unwrap();
+        let sig = sine(440.0, 0.6, 4096 + 2048 * 2, FS);
+        let states = engine.push_samples(&sig);
+        assert_eq!(states.len(), 3);
+        let before = states.last().unwrap();
+        let pitch_before = before.pitch.as_ref().unwrap();
+        assert_eq!(pitch_before.note, Note::A);
+        assert_eq!(pitch_before.name, "A4");
+        assert!(pitch_before.cents.abs() < 3.0, "{}", pitch_before.cents);
+        let held_before = before.held_freq_hz.unwrap();
+
+        // Saving the reference must not touch hop timing or hold state.
+        let pending_before = engine.samples_until_next_state();
+        engine.set_a4_hz(432.0).unwrap();
+        assert_eq!(engine.config().a4_hz, 432.0);
+        assert_eq!(engine.samples_until_next_state(), pending_before);
+
+        // Keep feeding the same 440 Hz tone: the held frequency survives and the next
+        // pitch uses A4 = 432 Hz, which puts 440 Hz around +31.8 cents above A4.
+        let cont = sine(440.0, 0.6, 2048 * 2, FS);
+        let states = engine.push_samples(&cont);
+        assert_eq!(states.len(), 2);
+        let after = states.last().unwrap();
+        let held = after
+            .held_freq_hz
+            .expect("set_a4_hz must not clear the existing hold");
+        assert!((held - held_before).abs() < 0.5, "held {held}");
+        let pitch_after = after.pitch.as_ref().expect("held frequency has pitch");
+        assert_eq!(pitch_after.note, Note::A);
+        assert_eq!(pitch_after.name, "A4");
+        let expected_cents = 1200.0 * (440.0_f64 / 432.0).log2();
+        assert!(
+            (pitch_after.cents - expected_cents).abs() < 1.5,
+            "cents {}, expected about {}",
+            pitch_after.cents,
+            expected_cents
+        );
+        assert!(
+            (30.0..34.0).contains(&pitch_after.cents),
+            "{}",
+            pitch_after.cents
+        );
+    }
+
+    #[test]
+    fn set_a4_hz_432_tunes_a_432_hz_sine_to_zero_cents() {
+        let mut engine = TunerEngine::new(config_4k(), FS).unwrap();
+        engine.set_a4_hz(432.0).unwrap();
+        let sig = sine(432.0, 0.6, 4096 + 2048, FS);
+        let states = engine.push_samples(&sig);
+        assert_eq!(states.len(), 2);
+        let last = states.last().unwrap();
+        let held = last.held_freq_hz.expect("valid tone must be held");
+        assert!((held - 432.0).abs() < 0.5, "held {held}");
+        let pitch = last.pitch.as_ref().expect("held frequency has pitch");
+        assert_eq!(pitch.note, Note::A);
+        assert_eq!(pitch.name, "A4");
+        assert!(pitch.cents.abs() < 3.0, "{}", pitch.cents);
     }
 }

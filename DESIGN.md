@@ -386,7 +386,7 @@ struct App {
   - 保持生效（`held_freq_hz != current_freq_hz` 近似）时可显示 `HOLD` 标记（小字/颜色 #FFB454），提升可解释性。
 - 交互控制行（新增，详情见 §7.6）：信息行下方 y≈338..392 放两行可点击控件，不与错误文本（y=420）和状态行（y=472）冲突：
   - 音源切换行：左按钮 `<` 命中区 x∈[70,102)、y∈[338,362)；右按钮 `>` 命中区 x∈[318,350)、y∈[338,362)；中间 11px COL_TEXT 文字居中于 (210, 345)，内容 `Device i/n: <设备名>`（i 为 1 起始；`device_index=None` 时显示 `Device -/n`），名字超过约 26 个 ASCII 字符时截断并加 `...`；
-  - A4 基准行：左按钮 `-1` 命中区 x∈[70,116)、y∈[368,392)；右按钮 `+1` 命中区 x∈[304,350)、y∈[368,392)；中间 13px COL_TEXT 文字居中于 (210, 376)，内容 `A4 = 440.0 Hz`（格式 `{:.1}`）；
+  - A4 基准行：左按钮 `-1` 命中区 x∈[70,116)、y∈[368,392)；右按钮 `+1` 命中区 x∈[304,350)、y∈[368,392)；中间 13px COL_TEXT 文字居中于 (210, 376)，内容 `A4 = 440.0 Hz`（格式 `{:.1}`）。该文字值区命中矩形为 x∈[116,304)、y∈[368,392)，点击进入手工输入编辑态（见 §7.6）：编辑态在值区画带边框输入框并显示 `A4 = {值}_` 光标；非法提交时在 (210, 402) 附近以 9px COL_ERROR 显示 ASCII 提示（高于 y=420 错误区，不覆盖），例：`invalid A4; e.g. 432.5` / `A4 must be 400-480 Hz`；
   - 按钮为圆角小矩形（圆角 6，填充 COL_SHELL、描边 COL_SHELL_STROKE，文字 COL_TEXT）；`device_count <= 1` 时设备箭头禁用（文字 COL_TEXT_DIM，点击不产生动作）；悬停按钮时 `mouse_interaction` 可返回指针手型（可选）。
 - 整体可选：外壳底部中央刻字 `RECORD-01` 或 `TUNER`（灰色 12px）。别用参考商品的型号避免混淆；写 `recorder · tuner` 也行。
 
@@ -410,7 +410,7 @@ struct App {
   - u32 颜色常量：`COL_BG=0x0B0D0F, COL_SHELL=0x15181C, COL_SHELL_STROKE=0x2A3037, COL_PANEL=0x050607, COL_PANEL_STROKE=0x1E242B, COL_LED_ON=0xDFF1FF, COL_LED_OFF=0x1B2026, COL_TEXT=0xE8F1F8, COL_TEXT_DIM=0x5E6B79, COL_NOTE=0x6FC7FF, COL_OK=0xC9FFD2, COL_WARN=0xFFD9A6, COL_ERROR=0xFF5B4D, COL_HOLD=0xFFB454, COL_METER_GREEN=0x6EE86E, COL_METER_YELLOW=0xFFE066, COL_METER_ORANGE=0xFF9E4A, COL_METER_RED=0xFF5B4D, COL_CURSOR=0xEAF6FF`；
   - `WIN_W: f32 = 420.0`, `WIN_H: f32 = 560.0`。
 - `fmt.rs`（ui-app 所有）：`format_cents(f64)->String`（非有限→"0"；round 后钳 [-50,50]；0→"0"；正→"+7"；负→"-12"）、`format_hz(f64)->String`（"440.0 Hz"）、`format_db(f64)->String`（"-18.3 dB"）。
-- `app.rs`（ui-app 所有）：`#[derive(Debug, Clone)] pub enum Message { Sample(DisplayState), Error(String), DevicePrev, DeviceNext, ReferenceStep(i32) }`（ReferenceStep 的 i32 为 ±1；App 收到后按步长增减 A4）。
+- `app.rs`（ui-app 所有）：`#[derive(Debug, Clone)] pub enum Message { Sample(DisplayState), Error(String), DevicePrev, DeviceNext, ReferenceStep(i32), ReferenceSet(f64) }`（ReferenceStep 的 i32 为 ±1 步进；ReferenceSet 为手工输入且已在 widgets 校验的基准值，App 收到后防御性忽略非有限/越界值，合法则更新 config 并通知 bridge）。
 - `widgets/`（ui-widgets 所有）：
   ```rust
   #[derive(Debug, Clone)]
@@ -426,9 +426,11 @@ struct App {
   ```
   `app.rs` 的 `view` 构造完整 `TunerView`（含 device 字段）后调用 `widgets::tuner_canvas(...)`；widgets 可用 `crate::theme` / `crate::fmt` / `crate::app::Message`。widgets 内部须有可单元测试的命中函数：`action_at(point: Point, view: &TunerView) -> Option<Message>`，与绘制按钮的坐标一致。三格七段解析规则：`'+7'`→['+',' ','7']、`'-12'`→['-','1','2']、`'0'`→[' ',' ','0']、`'+44'`→['+','4','4']。
 
+-  `widgets` 的 `Program::State = TunerControlState`（`#[derive(Debug, Clone, Default)]`，持久保存 A4 手工编辑态 `edit: Option<ReferenceEdit { buffer, replace_all, error }>`）；`draw(&self, state: &Self::State, ...)` 接收持久 State 以渲染输入框与错误提示（`TunerView` 每次 `view` 新建时不会丢失编辑草稿）。
+
 ### 7.6 交互：音源切换与 A4 基准实时微调
 
-**事件机制（iced 0.14 已核对源码）**：`canvas::Event = iced_core::event::Event`；仅 `Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))` 触发点击；`mouse::Cursor::position_in(bounds)` 返回画布内本地坐标（0..420 / 0..560）。`Program::update(&self, _state, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<Message>>` 命中按钮时返回 `Some(canvas::Action::Output(Message::...))`（iced_runtime `Action::Output(T)` 是消息输出变体）；未命中返回 `None`。点击位置先经 `action_at(point: LocalPoint, view)`（本地坐标 Point）判定，按钮坐标必须与 §7.3 的绘制坐标同源。
+**事件机制（iced 0.14 已核对源码 `iced_widget-0.14.2/src/canvas.rs` 与 `program.rs`）**：`canvas::Event = iced_core::event::Event`；仅 `Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))` 触发点击；`mouse::Cursor::position_in(bounds)` 返回画布内本地坐标（0..420 / 0..560）。`Program` trait 的 `update(&self, state: &mut Self::State, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>>`——**注意 `state` 是 `&mut Self::State`，且 `canvas::Action<Message>` 是 iced_widget 的 `Action` 结构体（不是 `iced_runtime::Action`；`Action::Output(Message)` 不适用于 canvas）**。可用构造：`canvas::Action::publish(message)` 发送消息；`canvas::Action::request_redraw()` 仅重绘；`.and_capture()` 标记事件已处理/吞掉事件。命中按钮返回 `Some(canvas::Action::publish(msg))`，未命中返回 `None`。点击位置先经 `action_at(point, view)`（本地坐标 Point）判定，按钮坐标必须与 §7.3 的绘制坐标同源。键盘：`canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, text, .. })`，`key: Key` 用 `Key::Named(Named::Backspace / Enter / Escape)`，`text: Option<SmolStr>` 取可打印字符（`text.as_deref()`）；编辑态动作以 `canvas::Action::request_redraw().and_capture()` 消费按键，提交用 `publish(Message::ReferenceSet(v)).and_capture()`。
 
 **音源切换（App/bridge 侧）**：
 - App 启动时读取 `tuner_core::input_devices()`（失败时 `devices = vec![]`，不阻断，仍尝试默认采集）；保存 `devices: Vec<DeviceInfo>`、`device_index: Option<usize>`、`device_label: String`。
@@ -442,6 +444,7 @@ struct App {
 - `TunerEngine::set_a4_hz(&mut self, a4_hz: f64) -> Result<(), ConfigError>`：校验有限且在 `[400, 480]`；仅更新 `self.config.a4_hz`，不重建 `SpectrumAnalyzer`、不清空 `HoldState`；之后每个 hop 的 `pitch::analyze(held_freq_hz, new_a4)` 使用新基准（已保持中的频率也在下一 hop 用新基准重算）。
 - bridge 控制通道：Bridge 持有 crossbeam channel 命令发送端（容量 ≥ 8 均可），命令 `BridgeCommand::SetA4(f64)`；pipeline 线程每轮 `try_recv()` 处理，`SetA4` 调 `engine.set_a4_hz`，校验失败则发布 `Message::Error(error.to_string())`。`Bridge::set_reference(&self, a4_hz: f64) -> Result<(), String>` 发送命令（通道断开返回错误字符串）；不重开音频、不清空保持状态。
 - `Message::ReferenceStep(delta: i32)`：忽略 delta=0；`new = (config.a4_hz + delta as f64)` 钳到 `[400.0, 480.0]`；若与旧值相同不做动作；否则 `self.config.a4_hz = new`，控制行/状态行立即显示新值，若存在 Bridge 则 `set_reference(new)`；下个 hop 的 pitch 反映新基准（最多约一个 hop 间隔）。步长 1 Hz，点击 8 次 440 → 432；边界 400/480 点击保持原值不报错。
+- 手工输入小数（点击 A4 值区）：点击 x∈[116,304)、y∈[368,392) 进入编辑态；`Program::State` 的 `TunerControlState` 保存 `ReferenceEdit { buffer, replace_all, error }`。初始 buffer 为当前 `config.a4_hz` 的 `{:.1}` 且首字符全替换；仅接受 ASCII 数字与小数点（逗号规范成点，其余字符忽略），最多 1 位小数、总字符数 ≤ 5；Backspace 删除；Enter 解析（trim、允许尾部小数点如 `432.`→432.0，范围 [400,480]，最多 1 位小数）成功且与当前不同则发布 `Message::ReferenceSet(value)`，相同则仅重绘；解析失败保留编辑态并显示红字提示（Empty/Format → `invalid A4; e.g. 432.5`，Range → `A4 must be 400-480 Hz`）。Esc 或点击编辑区外（含按钮）取消草稿；点到按钮时按钮动作照常生效。App 收到 `ReferenceSet`：finite 且在 [400,480] 且与当前不同才更新 config 并 `bridge.set_reference`，否则静默忽略；UI 立即显示新基准，pitch 在下一 hop 生效。
 - 注意：`DisplayState` 的 pitch 是上一 hop 以旧/新基准计算的混合过渡期，UI 显示以下一帧为准；控制行显示的是 App 当前配置值（立即）。
 
 **可测纯函数与测试（实现必须包含）**：
@@ -455,7 +458,7 @@ struct App {
 1. `cargo build --workspace`（debug 与 release 至少各一次；release 验证产物运行）。
 2. `cargo test --workspace` 全绿，含：
    - tuner-core 单元测试：pitch 用例（5.3 列）；hold 用例（5.4 列）；dsp 合成正弦波（精确频率 440、220、1234.5、方波/谐波较小峰、全零、静音、边界）验证频率误差、dBFS 合理；pipeline 端到端：合成正弦流经 `TunerEngine` 输出 DisplayState 验证；`set_a4_hz` 拒绝非法基准、实时切到 432 后 440 Hz 对应约 +31.8 cents 且 432 Hz 为 0、且不清空既有 hold。
-   - tuner-app 中纯函数测试：cents 格式化、格式化 Hz/dB 字符串（如 `format_cents`, `format_hz`, `format_db`）；设备轮转索引（None/Some、len=0/1/3、回绕）；ReferenceStep 的钳制与边界不变；`action_at` 命中四个按钮返回各自 Message、按钮外返回 None、`device_count<=1` 时设备箭头禁用而 Reference 仍有效；canvas 绘制可在测试里不崩溃（能测则测）。
+   - tuner-app 中纯函数测试：cents 格式化、格式化 Hz/dB 字符串（如 `format_cents`, `format_hz`, `format_db`）；设备轮转索引（None/Some、len=0/1/3、回绕）；ReferenceStep 的钳制与边界不变；ReferenceSet 合法小数与越界/非有限忽略；`parse_reference_input`（432.5 / 432. / 400 / 480 接受；空、2 位小数、越界拒绝）；编辑态键入（逗号规范化、1 位小数上限、≤5 字符）、Backspace 首字符全替换、Enter 提交/非法保留提示、Esc/点外取消、编辑中点击按钮取消草稿并派发按钮；`action_at` 命中四个按钮返回各自 Message、按钮外返回 None、`device_count<=1` 时设备箭头禁用而 Reference 仍有效；canvas 绘制可在测试里不崩溃（能测则测）。
 3. `cargo doc --workspace --no-deps` 无 warning（陌生的 crate API 通过 `cargo doc` 打开确认）。
 4. `cargo clippy --workspace --all-targets -- -D warnings` 全绿（或给出无法避免的允许列表理由）。
 5. 运行验证（如果环境有 Wayland 显示与音频源）：

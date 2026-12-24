@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use iced::futures::SinkExt;
 use iced::futures::StreamExt;
 use iced::futures::stream::BoxStream;
@@ -123,6 +124,25 @@ pub struct Bridge {
     stop_flag: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     source: BridgeSource,
+    commands: Sender<BridgeCommand>,
+}
+
+/// Commands sent from the UI thread to the pipeline thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BridgeCommand {
+    /// Update the A4 reference frequency (Hz) without reopening audio capture.
+    SetA4(f64),
+}
+
+/// Backlog capacity for UI-to-pipeline commands; clicks are rare and the pipeline drains
+/// every iteration.
+const COMMAND_CAPACITY: usize = 16;
+
+/// Sends a UI command to the pipeline thread, mapping a closed channel to an error string.
+fn send_command(commands: &Sender<BridgeCommand>, command: BridgeCommand) -> Result<(), String> {
+    commands
+        .send(command)
+        .map_err(|error| format!("failed to send command to pipeline thread: {error}"))
 }
 
 impl Bridge {
@@ -140,6 +160,14 @@ impl Bridge {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+
+    /// Requests a new A4 reference frequency on the running pipeline thread.
+    ///
+    /// Only pitch mapping changes; audio capture, the analyzer and peak-hold state stay
+    /// intact. Returns an error string when the pipeline command channel is closed.
+    pub fn set_reference(&self, a4_hz: f64) -> Result<(), String> {
+        send_command(&self.commands, BridgeCommand::SetA4(a4_hz))
     }
 }
 
@@ -222,16 +250,27 @@ pub fn spawn(config: TunerConfig, device: Option<String>) -> Result<Bridge, Stri
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_source = source.clone();
     let thread_stop = Arc::clone(&stop_flag);
+    let (command_tx, command_rx) = bounded(COMMAND_CAPACITY);
 
     let join = thread::Builder::new()
         .name("tuner-pipeline".to_owned())
-        .spawn(move || pipeline_loop(engine, reader, handle, thread_stop, thread_source))
+        .spawn(move || {
+            pipeline_loop(
+                engine,
+                reader,
+                handle,
+                thread_stop,
+                thread_source,
+                command_rx,
+            )
+        })
         .map_err(|e| format!("failed to spawn pipeline thread: {e}"))?;
 
     Ok(Bridge {
         stop_flag,
         join: Some(join),
         source,
+        commands: command_tx,
     })
 }
 
@@ -242,12 +281,26 @@ fn pipeline_loop(
     mut handle: CaptureHandle,
     stop_flag: Arc<AtomicBool>,
     source: BridgeSource,
+    commands: Receiver<BridgeCommand>,
 ) {
     let mut buf: Vec<f32> = Vec::with_capacity(CAPTURE_QUEUE_CAPACITY);
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
             break;
+        }
+
+        // Apply all pending UI commands first so a fresh A4 reference affects the analysis
+        // of any hops produced from the samples drained right after.
+        loop {
+            match commands.try_recv() {
+                Ok(BridgeCommand::SetA4(a4_hz)) => {
+                    if let Err(error) = engine.set_a4_hz(a4_hz) {
+                        source.slot.publish(Message::Error(error.to_string()));
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
         }
 
         buf.clear();
@@ -366,5 +419,17 @@ mod tests {
             result,
             Err(AudioError::Stream("unsupported sample format".to_owned()))
         );
+    }
+
+    #[test]
+    fn set_reference_command_round_trip_and_closed_channel_error() {
+        let (commands, receiver) = bounded(COMMAND_CAPACITY);
+        send_command(&commands, BridgeCommand::SetA4(432.0)).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(BridgeCommand::SetA4(432.0)));
+        assert_eq!(receiver.try_recv().unwrap_err(), TryRecvError::Empty);
+
+        drop(receiver);
+        let error = send_command(&commands, BridgeCommand::SetA4(432.0)).unwrap_err();
+        assert!(error.contains("failed to send command"), "got {error}");
     }
 }
