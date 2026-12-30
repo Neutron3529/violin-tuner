@@ -1,0 +1,22 @@
+[package]
+name = "tuner"
+version = "0.1.0"
+edition = "2021"
+description = "麦克风调音器（Tauri v2，仅支持 Wayland）"
+
+[lib]
+name = "tuner_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+cpal = "0.18.2"
+serde = { version = "1.0.230", features = ["derive"] }
+# webkit2gtk-4.1 锁定（已查实，勿加 features）：tauri 2.13.1 与 wry 0.58.3 的
+# [features] 均无 webkit2gtk-4.1 / webkit2gtk-6.0 feature；两者都依赖
+# webkit2gtk crate version = "3"，解析为 3.1.0，其 webkit2gtk-sys 3.1.0 的
+# system-deps 配置写死 name = "webkit2gtk-4.1"。本机仅装 4.1，故默认即锁 4.1。
+tauri = "2.13.1"
+tuner-core = { version = "0.1.0", path = "../crates/tuner-core" }
+
+[build-dependencies]
+tauri-build = "2.8.1"

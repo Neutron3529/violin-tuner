@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"麦克风调音器主窗口能力：核心默认权限与事件监听（listen tuner:reading / tuner:error）。","local":true,"windows":["main"],"permissions":["core:default","core:event:default","core:event:allow-listen","core:event:allow-unlisten"]}}
