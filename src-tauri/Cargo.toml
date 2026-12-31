@@ -15,7 +15,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # [features] 均无 webkit2gtk-4.1 / webkit2gtk-6.0 feature；两者都依赖
 # webkit2gtk crate version = "3"，解析为 3.1.0，其 webkit2gtk-sys 3.1.0 的
 # system-deps 配置写死 name = "webkit2gtk-4.1"。本机仅装 4.1，故默认即锁 4.1。
-tauri = "2.13.1"
+tauri = { version = "2.13.1", features = ["custom-protocol"] }
 tuner-core = { version = "0.1.0", path = "../crates/tuner-core" }
 
 [build-dependencies]
